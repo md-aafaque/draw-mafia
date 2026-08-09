@@ -1,3 +1,3 @@
 # README.md
 
-Play: draw-mafia.onrender.com
+Play: https://draw-mafia.onrender.com
