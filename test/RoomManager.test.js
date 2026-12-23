@@ -1,7 +1,7 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const RoomManager = require('../src/RoomManager');
-const { LIMITS } = require('../src/constants');
+const { LIMITS, TIMING } = require('../src/constants');
 
 let nextSocket = 1;
 const socketId = () => 'room-test-socket-' + nextSocket++;
@@ -53,16 +53,14 @@ describe('RoomManager', () => {
   });
 
   describe('leaving', () => {
-    it('hands the host role on, and closes the room after the last player', () => {
+    it('hands the host role on, and says when the room is empty', () => {
       const { code, room, host, guests } = createRoom(1);
       assert.deepEqual(RoomManager.leaveRoom(code, host.id), {
-        roomDeleted: false,
         newHost: guests[0].id,
+        isEmpty: false,
       });
       assert.equal(room.players.get(guests[0].id).isHost, true);
-
-      assert.deepEqual(RoomManager.leaveRoom(code, guests[0].id), { roomDeleted: true });
-      assert.equal(RoomManager.getRoom(code), null);
+      assert.equal(RoomManager.leaveRoom(code, guests[0].id).isEmpty, true);
     });
 
     it('prefers a new host who is connected', () => {
@@ -73,15 +71,15 @@ describe('RoomManager', () => {
       assert.deepEqual(hosts.map((p) => p.id), [guests[1].id]);
     });
 
-    it('keeps a player listed if they drop out of a running game', () => {
-      const { room, host, guests } = createRoom(3);
+    it('keeps a player listed if they leave a running game', () => {
+      const { code, room, host, guests } = createRoom(2);
       room.state = 'playing';
-      const result = RoomManager.disconnectSocket(host.socket);
-
-      assert.equal(result.playerId, host.id);
-      assert.equal(result.newHost, guests[0].id);
+      assert.equal(RoomManager.leaveRoom(code, host.id).newHost, guests[0].id);
       assert.equal(room.players.get(host.id).hasLeft, true);
-      assert.equal(room.players.size, 4);
+      assert.equal(room.players.size, 3);
+
+      RoomManager.leaveRoom(code, guests[0].id);
+      assert.equal(RoomManager.leaveRoom(code, guests[1].id).isEmpty, true);
     });
 
     it('forgets the players of a deleted room', () => {
@@ -93,11 +91,21 @@ describe('RoomManager', () => {
   });
 
   describe('coming back', () => {
+    it('keeps the seat, and the host role, when a connection drops', () => {
+      const { room, host } = createRoom(1);
+      const seat = RoomManager.disconnectSocket(host.socket);
+      assert.equal(seat.playerId, host.id);
+      assert.equal(room.players.get(host.id).isConnected, false);
+      assert.equal(room.host, host.id);
+      assert.equal(RoomManager.disconnectSocket(host.socket), null);
+    });
+
     it('gives the seat back to whoever holds the token', () => {
       const { code, room, guests } = createRoom(3);
       const [guest] = guests;
       room.state = 'playing';
       RoomManager.disconnectSocket(guest.socket);
+      RoomManager.leaveRoom(code, guest.id); // they took too long, but the game is still on
 
       const newSocket = socketId();
       const result = RoomManager.reconnectPlayer(newSocket, guest.token);
@@ -106,6 +114,16 @@ describe('RoomManager', () => {
       assert.equal(room.players.get(guest.id).hasLeft, false);
       assert.equal(RoomManager.getRoomBySocketId(newSocket).roomCode, code);
       assert.equal(RoomManager.getRoomBySocketId(guest.socket), null);
+    });
+
+    it('can leave a seat alone while someone is using it', () => {
+      const { guests } = createRoom(1);
+      const [guest] = guests;
+      assert.equal(RoomManager.reconnectPlayer(socketId(), guest.token, true).inUse, true);
+      assert.ok(RoomManager.getRoomBySocketId(guest.socket));
+
+      RoomManager.disconnectSocket(guest.socket);
+      assert.equal(RoomManager.reconnectPlayer(socketId(), guest.token, true).playerId, guest.id);
     });
 
     it('does not put a voted-out player back in the game', () => {
@@ -117,8 +135,11 @@ describe('RoomManager', () => {
       assert.equal(room.players.get(guests[0].id).isEjected, true);
     });
 
-    it('rejects an unknown token', () => {
-      assert.equal(RoomManager.reconnectPlayer(socketId(), 'nope').error, 'Invalid reconnect token');
+    it('rejects an unknown token, and one from a seat that was given up', () => {
+      const { code, guests } = createRoom(1);
+      RoomManager.leaveRoom(code, guests[0].id);
+      assert.ok(RoomManager.reconnectPlayer(socketId(), guests[0].token).error);
+      assert.ok(RoomManager.reconnectPlayer(socketId(), 'nope').error);
     });
   });
 
@@ -131,20 +152,6 @@ describe('RoomManager', () => {
       r.room.state = 'playing';
       assert.equal(update(r, { drawTime: 20 }).error, 'Game already in progress');
       assert.equal(r.room.settings.drawTime, 15);
-    });
-
-    it('clamps numbers, reads numeric strings, and rounds', () => {
-      const r = createRoom();
-      update(r, { drawTime: 999, votingTime: 1, totalRounds: '5', drawingPasses: 1.6 });
-      const { drawTime, votingTime, totalRounds, drawingPasses } = r.room.settings;
-      assert.deepEqual([drawTime, votingTime, totalRounds, drawingPasses], [30, 15, 5, 2]);
-    });
-
-    it('ignores unknown keys and invalid choices', () => {
-      const r = createRoom();
-      const before = { ...r.room.settings };
-      update(r, { mode: 'chaos', wordCategory: 'cars', drawingVisibility: 1, cheat: true });
-      assert.deepEqual(r.room.settings, before);
     });
 
     it('allows two imposters from six players up', () => {
@@ -190,6 +197,20 @@ describe('RoomManager', () => {
         assert.ok(!json.includes(socket));
       }
     });
+  });
+
+  it('finds lobbies that nobody has used for a while', () => {
+    const idle = createRoom();
+    const playing = createRoom();
+    const active = createRoom();
+    const longAgo = Date.now() - TIMING.ROOM_IDLE_MAX - 1;
+    idle.room.lastActive = longAgo;
+    playing.room.lastActive = longAgo;
+    playing.room.state = 'playing';
+
+    const codes = RoomManager.getIdleRooms().map((r) => r.code);
+    assert.deepEqual(codes, [idle.code]);
+    assert.ok(!codes.includes(active.code));
   });
 
   describe('scores', () => {

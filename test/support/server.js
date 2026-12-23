@@ -2,15 +2,15 @@ const { once } = require('node:events');
 const { io: connect } = require('socket.io-client');
 const { TIMING } = require('../../src/constants');
 const RoomManager = require('../../src/RoomManager');
-const { server, io } = require('../../server');
 
 // Real sockets, but short waits. Drawing, voting and guessing end early once
 // every player has acted, so only these phases have to run out.
 const SHORT = { ROLE_REVEAL_DURATION: 50, ROUND_TRANSITION: 50 };
 const SHORT_DISCUSSION = 0.05;
 
-async function startServer() {
-  Object.assign(TIMING, SHORT);
+async function startServer(timing = {}) {
+  Object.assign(TIMING, SHORT, timing);
+  const { server, io } = require('../../server'); // only now, as it reads TIMING
   server.listen(0);
   await once(server, 'listening');
   const url = 'http://localhost:' + server.address().port;
@@ -19,11 +19,25 @@ async function startServer() {
   return {
     url,
 
-    async client(name) {
-      const player = createPlayer(connect(url, { transports: ['websocket'], forceNew: true }), name);
+    async client(name, auth = {}) {
+      const socket = connect(url, { transports: ['websocket'], forceNew: true, auth });
+      const player = createPlayer(socket, name);
       clients.push(player);
       await player.next('connect');
       return player;
+    },
+
+    // What our client does when its page loads again.
+    async refresh(player) {
+      player.socket.close();
+      return this.returnTo(player);
+    },
+
+    async returnTo(player) {
+      const back = await this.client(player.name, { token: player.token });
+      back.send('sync');
+      back.join(await back.next('reconnected'));
+      return back;
     },
 
     // A lobby of connected players, everyone ready, with quick settings.
@@ -34,13 +48,14 @@ async function startServer() {
 
       host.send('create-room', { playerName: host.name });
       host.join(await host.next('room-created'));
+      const room = RoomManager.getRoom(host.roomCode);
+      Object.assign(room.settings, { drawingPasses: 1, discussionTime: SHORT_DISCUSSION }, settings);
+
       for (const guest of guests) {
         guest.send('join-room', { roomCode: host.roomCode, playerName: guest.name });
         guest.join(await guest.next('room-joined'));
       }
 
-      const room = RoomManager.getRoom(host.roomCode);
-      Object.assign(room.settings, { drawingPasses: 1, discussionTime: SHORT_DISCUSSION }, settings);
       for (const guest of guests) {
         guest.send('toggle-ready');
         await guest.next('room-updated', (d) => d.room.players.find((p) => p.id === guest.id).ready);
