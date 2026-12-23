@@ -985,8 +985,8 @@ body {
   cursor: pointer;
   transition: all 0.2s;
 }
-.vote-card-inline:hover:enabled { border-color: var(--border2); background: var(--surface2); }
-.vote-card-inline:disabled { opacity: 0.4; cursor: default; }
+.vote-card-inline:hover { border-color: var(--border2); background: var(--surface2); }
+.vote-card-inline:disabled { opacity: 0.4; pointer-events: none; }
 .vote-card-inline[aria-pressed="true"] {
   border-color: var(--primary);
   background: var(--primary-glow);
