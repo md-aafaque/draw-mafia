@@ -18,6 +18,8 @@ const DrawCanvas = (() => {
   const LOGICAL_W = 800;
   const LOGICAL_H = 500;
   const MIN_POINT_DIST = 2;
+  const MAX_STROKE_POINTS = 400; // the server takes up to 500 per stroke
+  const MAX_BATCH_POINTS = 100; // and 100 per message
 
   let liveStreaming = true;
   let activeRemoteStroke = null;
@@ -103,9 +105,16 @@ const DrawCanvas = (() => {
     const rect = canvas.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return { x: 0, y: 0 };
     return {
-      x: (e.clientX - rect.left) / rect.width,
-      y: (e.clientY - rect.top) / rect.height,
+      x: cleanCoord((e.clientX - rect.left) / rect.width),
+      y: cleanCoord((e.clientY - rect.top) / rect.height),
     };
+  }
+
+  // A line may run over the edge of the canvas, but not endlessly. Four decimals
+  // are finer than a pixel, and halve what we have to send.
+  function cleanCoord(value) {
+    const limited = Math.min(1.5, Math.max(-0.5, value));
+    return Math.round(limited * 10000) / 10000;
   }
 
   function pointDist(a, b) {
@@ -121,7 +130,10 @@ const DrawCanvas = (() => {
     e.preventDefault();
     canvas.setPointerCapture(e.pointerId);
     isDrawing = true;
-    const pt = getCanvasCoords(e);
+    startStroke(getCanvasCoords(e));
+  }
+
+  function startStroke(pt) {
     currentStroke = {
       id: Date.now() + '-' + Math.random().toString(36).slice(2, 6),
       points: [pt],
@@ -158,6 +170,11 @@ const DrawCanvas = (() => {
     if (liveStreaming) {
       pointBuffer.push(pt);
     }
+    if (currentStroke.points.length >= MAX_STROKE_POINTS) {
+      // Carry on in a new stroke, before this one gets too long to send.
+      finishStroke();
+      startStroke(pt);
+    }
     redrawCanvas();
   }
 
@@ -168,9 +185,9 @@ const DrawCanvas = (() => {
   // ── Point buffering ───────────────────────────────────────
 
   function flushPointBuffer() {
-    if (pointBuffer.length > 0 && onDrawPointsCallback && currentStroke) {
-      onDrawPointsCallback({ id: currentStroke.id, points: pointBuffer.slice() });
-      pointBuffer = [];
+    while (pointBuffer.length > 0) {
+      const points = pointBuffer.splice(0, MAX_BATCH_POINTS);
+      onDrawPointsCallback({ id: currentStroke.id, points });
     }
   }
 
@@ -179,7 +196,10 @@ const DrawCanvas = (() => {
   function flushCurrentStroke() {
     if (!isDrawing || !currentStroke) return;
     isDrawing = false;
+    finishStroke();
+  }
 
+  function finishStroke() {
     if (pointBufferTimer) {
       clearInterval(pointBufferTimer);
       pointBufferTimer = null;
@@ -270,8 +290,7 @@ const DrawCanvas = (() => {
 
   function handleDrawStart(data) {
     if (!data || !data.id || !data.point) return;
-    if (currentStroke && currentStroke.id === data.id) return;
-    if (activeRemoteStroke && activeRemoteStroke.id === data.id) return;
+    handleDrawEnd({}); // in case we missed the end of the last one
     activeRemoteStroke = {
       id: data.id,
       points: [data.point],
@@ -285,24 +304,16 @@ const DrawCanvas = (() => {
   function handleDrawPoints(data) {
     if (!activeRemoteStroke || !data || !data.id || !data.points) return;
     if (activeRemoteStroke.id !== data.id) return;
-    for (const pt of data.points) {
-      if (pt && typeof pt.x === 'number' && typeof pt.y === 'number') {
-        if (pt.x >= 0 && pt.x <= 1 && pt.y >= 0 && pt.y <= 1) {
-          activeRemoteStroke.points.push(pt);
-        }
-      }
-    }
+    activeRemoteStroke.points.push(...data.points);
     redrawCanvas();
   }
 
   function handleDrawEnd(data) {
     if (!activeRemoteStroke) return;
     if (data && data.id && activeRemoteStroke.id !== data.id) return;
-    // Our own strokes come back too, and we already have the full version.
-    const known = allStrokes.some((s) => s.id === activeRemoteStroke.id);
-    if (!known) upsertStroke(activeRemoteStroke);
+    upsertStroke(activeRemoteStroke);
     activeRemoteStroke = null;
-    redraw();
+    redrawCanvas();
   }
 
   function setLiveStreaming(enabled) {
@@ -323,6 +334,7 @@ const DrawCanvas = (() => {
   // The server's copy of the whole canvas replaces ours.
   function setStrokes(strokes) {
     allStrokes = (Array.isArray(strokes) ? strokes : []).filter(isStroke).slice(0, MAX_STROKES);
+    activeRemoteStroke = null;
     redrawCanvas();
   }
 
@@ -431,9 +443,6 @@ const DrawCanvas = (() => {
     if (discCtx) drawAllStrokes(discCtx, allStrokes);
   }
 
-  function copyToDiscussion() {
-  }
-
   function onStroke(cb) { onStrokeCallback = cb; }
   function onDrawStart(cb) { onDrawStartCallback = cb; }
   function onDrawPoints(cb) { onDrawPointsCallback = cb; }
@@ -459,7 +468,6 @@ const DrawCanvas = (() => {
     revealTurnStrokes,
     undoLastStroke,
     clearCanvas,
-    copyToDiscussion,
     onStroke,
     onDrawStart,
     onDrawPoints,

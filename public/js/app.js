@@ -3,7 +3,17 @@
    ═══════════════════════════════════════════════════════════ */
 
 (() => {
-  const RECONNECT_KEY = 'drawmafia_reconnect';
+  const SEAT_KEY = 'drawmafia_seat';
+  const NAME_KEY = 'drawmafia_name';
+  const MUTED_KEY = 'drawmafia_muted';
+  const WAKE_NOTE_DELAY = 1500;
+  const CHAT_IDS = ['chat-lobby', 'chat-game', 'chat-game-mobile'];
+  const PHASE_LABELS = {
+    drawing: 'Drawing',
+    discussion: 'Discussion',
+    voting: 'Voting',
+    'word-guess': 'Word Guess',
+  };
 
   const state = {
     socket: null,
@@ -28,7 +38,7 @@
     snipeTimerHandle: null,
     timerStart: 0,
     timerDuration: 0,
-    codeRevealed: true,
+    codeRevealed: false,
     reconnectToken: null,
     lastGameOutcome: null,
     announceTimer: null,
@@ -36,73 +46,137 @@
 
   const $ = (s) => document.querySelector(s);
 
-  // ── Socket ────────────────────────────────────────────────
+  // ── Storage ───────────────────────────────────────────────
+  // A browser can block storage, and then even touching it throws. The game works
+  // without it.
+  function openStore(name) {
+    const attempt = (action) => {
+      try { return action(window[name]); } catch { return null; }
+    };
+    return {
+      get: (key) => attempt((s) => s.getItem(key)),
+      set: (key, value) => attempt((s) => s.setItem(key, value)),
+      remove: (key) => attempt((s) => s.removeItem(key)),
+    };
+  }
+
+  const tabStore = openStore('sessionStorage'); // survives a refresh of this tab
+  const browserStore = openStore('localStorage'); // shared by all tabs
+
+  // ── Seat ──────────────────────────────────────────────────
+  // The server gives us a token for our seat in a room, and with it this tab gets
+  // the seat back after a refresh. The browser store has it too, in case the tab
+  // was closed. By then another tab may be using the seat, so for that copy we
+  // only ask for the seat if it is free.
+  function readSeat(store) {
+    try { return JSON.parse(store.get(SEAT_KEY)); } catch { return null; }
+  }
+
+  function saveSeat({ reconnectToken: token, roomCode }) {
+    const seat = JSON.stringify({ token, roomCode });
+    tabStore.set(SEAT_KEY, seat);
+    browserStore.set(SEAT_KEY, seat);
+  }
+
+  function forgetSeat(token) {
+    [tabStore, browserStore].forEach((store) => {
+      const seat = readSeat(store);
+      if (seat && seat.token === token) store.remove(SEAT_KEY);
+    });
+  }
+
+  // The seat this tab is in, or was in before a refresh.
+  function ownSeat() {
+    if (state.roomCode) return { token: state.reconnectToken, roomCode: state.roomCode };
+    return readSeat(tabStore);
+  }
+
+  function seatAuth() {
+    const own = ownSeat();
+    if (own) return { token: own.token };
+    const last = readSeat(browserStore);
+    return last ? { token: last.token, onlyIfFree: true } : {};
+  }
+
+  // ── Connection ────────────────────────────────────────────
+  let wakeNoteTimer = null;
+
+  // Free hosting puts the server to sleep when nobody is playing, and waking it
+  // takes a while. Say so, or the page looks broken.
+  function setOnline(isOnline) {
+    const note = $('#wake-note');
+    const banner = $('#offline-banner');
+    const wasShown = note.textContent || banner.textContent;
+    clearTimeout(wakeNoteTimer);
+    note.textContent = '';
+    banner.textContent = '';
+
+    if (isOnline) {
+      if (wasShown) UI.toast('Connected', 'success');
+    } else if (state.roomCode) {
+      banner.textContent = 'Connection lost. Reconnecting…';
+    } else {
+      wakeNoteTimer = setTimeout(() => {
+        note.textContent = 'Waking up the server. This can take up to a minute.';
+      }, WAKE_NOTE_DELAY);
+    }
+  }
+
   function connectSocket() {
-    state.socket = io({ transports: ['websocket', 'polling'] });
+    setOnline(false);
+    state.socket = io({
+      transports: ['websocket', 'polling'],
+      tryAllTransports: true,
+      auth: (send) => send(seatAuth()),
+    });
 
     state.socket.on('connect', () => {
-      console.log('Connected:', state.socket.id);
-      UI.toast('Connected', 'success');
-      try {
-        const stored = JSON.parse(localStorage.getItem(RECONNECT_KEY));
-        if (stored && stored.token && !state.roomCode) {
-          state.socket.emit('reconnect-game', { reconnectToken: stored.token });
-        }
-      } catch {}
+      setOnline(true);
+      state.socket.emit('sync'); // if we have a seat, the server answers with 'reconnected'
     });
 
-    state.socket.on('disconnect', () => {
-      UI.toast('Connection lost. Reconnecting...', 'error');
+    state.socket.on('disconnect', () => setOnline(false));
+
+    state.socket.on('reconnected', (data) => {
+      enterRoom(data);
+      // During a game, the messages for the current phase come right after this.
+      if (!data.inGame) showScreen('lobby');
     });
 
-    state.socket.on('reconnect', () => {
-      UI.toast('Reconnected!', 'success');
-      if (state.reconnectToken && state.roomCode) {
-        state.socket.emit('reconnect-game', { reconnectToken: state.reconnectToken });
-      } else {
-        try {
-          const stored = JSON.parse(localStorage.getItem(RECONNECT_KEY));
-          if (stored && stored.token) {
-            state.socket.emit('reconnect-game', { reconnectToken: stored.token });
-          }
-        } catch {}
-      }
+    // The server restarted, or we were away for too long.
+    state.socket.on('seat-lost', (data) => {
+      const own = ownSeat();
+      forgetSeat(data.token);
+      if (!own) return; // left over from an earlier visit
+      resetState();
+      showScreen('home');
+      $('#input-code').value = own.roomCode;
+      UI.toast('You lost your seat in the room. Try joining again.', 'error');
+    });
+
+    state.socket.on('seat-moved', () => {
+      tabStore.remove(SEAT_KEY);
+      state.reconnectToken = null; // the other tab needs it, so don't forget it
+      resetState();
+      showScreen('home');
+      UI.toast('You are playing in another tab now', 'info');
     });
 
     state.socket.on('error', (data) => {
       UI.toast(data.message || 'Error', 'error');
-      const createBtn = $('#btn-create');
-      const joinBtn = $('#btn-join');
-      if (createBtn) { createBtn.disabled = false; createBtn.textContent = 'Create Room'; }
-      if (joinBtn) { joinBtn.disabled = false; joinBtn.textContent = 'Join'; }
+      resetHomeButtons();
+      updateStartButton();
     });
 
     // ── Room events ──
     state.socket.on('room-created', (data) => {
-      const createBtn = $('#btn-create');
-      if (createBtn) { createBtn.disabled = false; createBtn.textContent = 'Create Room'; }
-      state.roomCode = data.roomCode;
-      state.myId = data.playerId;
-      state.isHost = true;
-      state.codeRevealed = false;
-      state.reconnectToken = data.reconnectToken;
-      try { localStorage.setItem(RECONNECT_KEY, JSON.stringify({ token: data.reconnectToken, roomCode: data.roomCode })); } catch {}
-      applyRoomState(data.room);
+      enterRoom(data);
       showScreen('lobby');
-      updateLobbyCodeDisplay();
     });
 
     state.socket.on('room-joined', (data) => {
-      const joinBtn = $('#btn-join');
-      if (joinBtn) { joinBtn.disabled = false; joinBtn.textContent = 'Join'; }
-      state.roomCode = data.roomCode;
-      state.myId = data.playerId;
-      state.codeRevealed = false;
-      state.reconnectToken = data.reconnectToken;
-      try { localStorage.setItem(RECONNECT_KEY, JSON.stringify({ token: data.reconnectToken, roomCode: data.roomCode })); } catch {}
-      applyRoomState(data.room);
+      enterRoom(data);
       showScreen('lobby');
-      updateLobbyCodeDisplay();
     });
 
     state.socket.on('player-joined', (data) => {
@@ -110,22 +184,18 @@
       AudioEngine.playDing();
     });
 
+    // The three below are each followed by 'room-updated'.
     state.socket.on('player-left', (data) => {
-      if (data.newHost === state.myId) {
-        state.isHost = true;
-        UI.toast('You are now the host', 'info');
-      }
-      if (data.room) applyRoomState(data.room);
-      else updateLobbyPlayers();
+      if (state.roomState === 'playing') UI.toast(nameOf(data.playerId) + ' left the game', 'info');
+      if (data.newHost === state.myId) UI.toast('You are now the host', 'info');
     });
 
-    state.socket.on('host-changed', (data) => {
-      if (data.newHostId === state.myId) {
-        state.isHost = true;
-        UI.toast('You are now the host', 'info');
-      } else {
-        state.isHost = false;
-      }
+    state.socket.on('player-disconnected', (data) => {
+      UI.toast(nameOf(data.playerId) + ' lost the connection', 'info');
+    });
+
+    state.socket.on('player-reconnected', (data) => {
+      UI.toast(nameOf(data.playerId) + ' is back', 'info');
     });
 
     state.socket.on('player-kicked', () => {
@@ -151,6 +221,7 @@
     // ── Game events ──
     state.socket.on('game-started', () => { state.roomState = 'playing'; });
 
+    // Any of the messages from here on can be the first one we get, after a refresh.
     state.socket.on('role-assigned', (data) => {
       state.myRole = data.role;
       state.myWord = data.word;
@@ -161,77 +232,31 @@
 
     state.socket.on('round-started', (data) => {
       state.currentPhase = 'role-reveal';
-      const gRound = $('#g-round');
-      if (gRound) gRound.textContent = 'Round ' + data.round + '/' + data.totalRounds;
       showRoleReveal(data);
     });
 
     state.socket.on('phase-changed', (data) => {
       state.currentPhase = data.phase;
       removeSnipeOverlay();
+      openGameScreen(data);
       switch (data.phase) {
         case 'drawing':
-          showScreen('game');
-          hideAllBottomBars();
-          showEjectedOverlay(state.isOut);
-          if (!data.persistDrawings) {
-            DrawCanvas.clearCanvas();
-          }
+          if (!data.persistDrawings) DrawCanvas.clearCanvas();
           DrawCanvas.setLiveStreaming(data.drawingVisibility === 'live');
-          DrawCanvas.disableDrawing();
-          requestAnimationFrame(() => {
-            DrawCanvas.resize();
-            setupGameScreen();
-            const discOverlay = $('#disc-overlay');
-            if (discOverlay) discOverlay.style.display = 'none';
-            const gPhase = $('#g-phase');
-            if (gPhase) gPhase.textContent = 'Drawing';
-          });
           break;
         case 'discussion':
-          DrawCanvas.disableDrawing();
-          hideAllBottomBars();
-          if (state.settings.mode === 'blind') {
-            const wb1 = $('#g-word-bar');
-            if (wb1) wb1.style.display = 'none';
-          }
-          const discTools = $('#disc-tools');
-          if (discTools) discTools.style.display = '';
-          const discOv = $('#disc-overlay');
-          if (discOv) discOv.style.display = '';
-          const drawTools1 = $('#draw-tools');
-          if (drawTools1) drawTools1.style.display = 'none';
-          const gPhase1 = $('#g-phase');
-          if (gPhase1) gPhase1.textContent = 'Discussion';
-          if (state.currentScreen !== 'game') {
-            showScreen('game');
-            requestAnimationFrame(() => {
-              DrawCanvas.resize();
-              DrawCanvas.copyToDiscussion();
-            });
-          }
-          startTimer('g', data.duration);
+          $('#disc-tools').style.display = '';
+          $('#disc-overlay').style.display = '';
+          startTimer('g', data.duration, data.timeLeft);
           break;
         case 'voting':
-          DrawCanvas.disableDrawing();
-          hideAllBottomBars();
-          if (state.settings.mode === 'blind') {
-            const wb2 = $('#g-word-bar');
-            if (wb2) wb2.style.display = 'none';
-          }
-          const voteTools = $('#vote-tools');
-          if (voteTools && !state.isOut) voteTools.style.display = '';
-          const discOv2 = $('#disc-overlay');
-          if (discOv2) discOv2.style.display = 'none';
-          const drawTools2 = $('#draw-tools');
-          if (drawTools2) drawTools2.style.display = 'none';
-          const gPhase2 = $('#g-phase');
-          if (gPhase2) gPhase2.textContent = 'Voting';
+          if (!state.isOut) $('#vote-tools').style.display = '';
           showInlineVoting(data);
-          startTimer('g', data.duration);
+          startTimer('g', data.duration, data.timeLeft);
           break;
         case 'word-guess':
-          showWordGuessOverlay(data);
+          showWordGuess(data);
+          startTimer('g', data.duration, data.timeLeft);
           break;
       }
     });
@@ -239,7 +264,7 @@
     state.socket.on('turn-started', (data) => {
       state.currentTurnId = data.playerId;
       updateGameTurn(data);
-      startTimer('g', data.drawTime);
+      startTimer('g', data.drawTime, data.timeLeft);
     });
 
     state.socket.on('turn-ended', (data) => {
@@ -263,15 +288,7 @@
 
     state.socket.on('chat-message', (data) => {
       AudioEngine.playMessage();
-      ['chat-lobby', 'chat-game', 'chat-game-mobile'].forEach((id) => {
-        const el = document.getElementById(id);
-        if (el) {
-          UI.renderChat(el, data);
-          while (el.children.length > 200) {
-            el.removeChild(el.firstChild);
-          }
-        }
-      });
+      addChat(data);
     });
 
     state.socket.on('vote-cast', (data) => {
@@ -330,33 +347,6 @@
       updateStartButton();
     });
 
-    state.socket.on('player-reconnected', (data) => {
-      if (data.room) applyRoomState(data.room);
-      UI.toast('A player reconnected', 'info');
-    });
-
-    state.socket.on('reconnected', (data) => {
-      state.myId = data.playerId;
-      state.roomCode = data.roomCode;
-      state.reconnectToken = data.reconnectToken;
-      applyRoomState(data.room);
-
-      if (data.gameState) {
-        state.roomState = 'playing';
-        state.currentPhase = data.gameState.phase;
-        if (data.gameState.phase === 'role-reveal') {
-          showScreen('role-reveal');
-        } else {
-          showScreen('game');
-          setupGameScreen();
-        }
-      } else {
-        showScreen('lobby');
-      }
-
-      UI.toast('Reconnected successfully', 'success');
-    });
-
     state.socket.on('removed-from-room', (data) => {
       if (playAgainTimerInterval) { clearInterval(playAgainTimerInterval); playAgainTimerInterval = null; }
       UI.toast(data.reason || 'You were removed from the room', 'error');
@@ -369,20 +359,38 @@
       const deadline = data.timeLeftMs != null ? Date.now() + data.timeLeftMs : null;
       updatePlayAgainStatus(data.playAgainPlayers || [], deadline);
       startPlayAgainTimer(data.playAgainPlayers || [], deadline);
-    });
-
-    state.socket.on('player-disconnected', (data) => {
-      if (data && data.playerId) {
-        const p = state.players.find((pl) => pl.id === data.playerId);
-        UI.toast((p ? p.name : 'A player') + ' disconnected', 'info');
-      } else {
-        UI.toast('A player disconnected', 'info');
-      }
+      if (data.playAgainPlayers.includes(state.myId)) showWaitingForOthers();
     });
   }
 
   // ── Room state ────────────────────────────────────────────
+  function enterRoom(data) {
+    state.myId = data.playerId;
+    state.roomCode = data.roomCode;
+    state.reconnectToken = data.reconnectToken;
+    saveSeat(data);
+    resetHomeButtons();
+    applyRoomState(data.room);
+    updateLobbyCodeDisplay();
+    CHAT_IDS.forEach((id) => { document.getElementById(id).innerHTML = ''; });
+    (data.chat || []).forEach(addChat);
+  }
+
+  function nameOf(playerId) {
+    const player = state.players.find((p) => p.id === playerId);
+    return player ? player.name : 'A player';
+  }
+
+  function addChat(message) {
+    CHAT_IDS.forEach((id) => {
+      const el = document.getElementById(id);
+      UI.renderChat(el, message);
+      while (el.children.length > 200) el.removeChild(el.firstChild);
+    });
+  }
+
   function applyRoomState(room) {
+    state.roomState = room.state;
     state.players = room.players || [];
     state.settings = room.settings || {};
     state.isHost = room.host === state.myId;
@@ -439,8 +447,11 @@
     const allReady = nonHostPlayers.length > 0 && readyCount === nonHostPlayers.length;
 
     const canStart = state.isHost && state.players.length >= minPlayers;
-    btn.disabled = !canStart || (nonHostPlayers.length > 0 && !allReady);
-    if (canStart && nonHostPlayers.length > 0) {
+    const away = state.players.find((p) => !p.isConnected);
+    btn.disabled = !canStart || !!away || (nonHostPlayers.length > 0 && !allReady);
+    if (canStart && away) {
+      btn.textContent = 'Waiting for ' + away.name + ' to reconnect...';
+    } else if (canStart && nonHostPlayers.length > 0) {
       btn.textContent = 'Start Game (' + readyCount + '/' + nonHostPlayers.length + ' ready)';
     } else if (canStart) {
       btn.textContent = 'Start Game';
@@ -468,6 +479,8 @@
     if (screen) {
       screen.classList.add('active');
       state.currentScreen = name;
+      // A hidden chat can't scroll along with new messages.
+      screen.querySelectorAll('.chat-messages').forEach((el) => { el.scrollTop = el.scrollHeight; });
     }
   }
 
@@ -509,6 +522,23 @@
   }
 
   // ── Game Screen ───────────────────────────────────────────
+  function openGameScreen(data) {
+    showScreen('game');
+    DrawCanvas.disableDrawing();
+    DrawCanvas.resize();
+    state.currentTurnId = null;
+    setupGameScreen();
+    hideAllBottomBars();
+    showEjectedOverlay(state.isOut);
+    $('#turn-banner').style.display = 'none';
+    $('#disc-overlay').style.display = 'none';
+    $('#g-round').textContent = 'Round ' + data.round + '/' + data.totalRounds;
+    $('#g-phase').textContent = PHASE_LABELS[data.phase];
+    if (state.settings.mode === 'blind' && data.phase !== 'drawing') {
+      $('#g-word-bar').style.display = 'none';
+    }
+  }
+
   function setupGameScreen() {
     updateGamePlayerList();
     const wordBar = $('#g-word-bar');
@@ -573,6 +603,7 @@
   function showInlineVoting(data) {
     state.selectedVote = null;
     state.votes = {};
+    data.voted.forEach((id) => { state.votes[id] = true; });
     const votePlayers = data.players;
     const container = $('#vote-cards-inline');
 
@@ -604,13 +635,14 @@
     const isImposter = state.myRole === 'imposter';
     const isClassic = state.settings.mode === 'classic';
     const snipeBtn = $('#btn-snipe');
-    if (isImposter && isClassic) {
+    if (isImposter && isClassic && !data.snipeUsed) {
       snipeBtn.style.display = '';
       snipeBtn.onclick = () => showSnipeDialog();
     } else {
       snipeBtn.style.display = 'none';
     }
 
+    if (state.votes[state.myId]) disableInlineVoteUI();
     updateInlineVoteCount();
   }
 
@@ -722,7 +754,7 @@
       const textEl = timerWrap.querySelector('.guess-timer-text');
       const statusEl = timerWrap.querySelector('.guess-timer-status');
       const total = opts.duration * 1000;
-      const start = Date.now();
+      const start = Date.now() - (opts.duration - opts.timeLeft) * 1000;
       const tick = () => {
         const elapsed = Date.now() - start;
         if (elapsed >= total) {
@@ -741,38 +773,22 @@
     }
   }
 
-  function showWordGuessOverlay(data) {
+  function showWordGuess(data) {
     AudioEngine.playReveal();
-    const isImposter = state.myId === data.imposterId;
 
-    if (isImposter) {
+    if (state.myId === data.imposterId) {
       showSnipeDialog({
         title: 'Guess the Word!',
         subtitle: 'You\'ve been caught! Guess the word to stay in the game. You have one attempt.',
         btnText: 'Guess',
         emitEvent: 'guess-word',
         successToast: 'Word guessed!',
-        duration: data.duration || 15,
+        duration: data.duration,
+        timeLeft: data.timeLeft === undefined ? data.duration : data.timeLeft,
       });
     } else {
-      hideAllBottomBars();
-      if (state.currentScreen !== 'game') {
-        showScreen('game');
-        requestAnimationFrame(() => {
-          DrawCanvas.resize();
-          DrawCanvas.copyToDiscussion();
-        });
-      }
-      const gPhase = $('#g-phase');
-      if (gPhase) gPhase.textContent = 'Word Guess';
-      startTimer('g', data.duration || 15);
       UI.toast('The imposter has been caught! They get to guess the word...', 'info');
     }
-  }
-
-  // ── Word Guess (legacy — kept for compatibility) ────────
-  function showWordGuessScreen(data) {
-    showWordGuessOverlay(data);
   }
 
   // ── Results ───────────────────────────────────────────────
@@ -901,8 +917,7 @@
       });
     }
 
-    const transitionDelay = data.transitionDelay || 5;
-    let remaining = transitionDelay;
+    let remaining = Math.ceil(data.transitionDelay);
     const countEl = $('#res-next-count');
     const resNextEl = $('#res-next');
     if (resNextEl) {
@@ -932,6 +947,7 @@
     }
 
     const outcome = state.lastGameOutcome;
+    state.lastGameOutcome = null; // announced once, not again after a reconnect
     if (!outcome || !outcome.winner) {
       showGameOver(data, true);
       return;
@@ -999,14 +1015,19 @@
     btnAgain.disabled = false;
     btnAgain.onclick = () => {
       state.socket.emit('play-again');
-      btnAgain.disabled = true;
-      btnAgain.textContent = 'Waiting for others...';
+      showWaitingForOthers();
     };
 
     const playAgainStatus = $('#play-again-status');
     if (playAgainStatus) playAgainStatus.textContent = '';
 
     if (!skipAudio) AudioEngine.playWinFanfare();
+  }
+
+  function showWaitingForOthers() {
+    const btnAgain = $('#btn-again');
+    btnAgain.disabled = true;
+    btnAgain.textContent = 'Waiting for others...';
   }
 
   let playAgainTimerInterval = null;
@@ -1041,16 +1062,17 @@
   }
 
   // ── Timer ─────────────────────────────────────────────────
-  function startTimer(prefix, duration) {
+  // Both in seconds. There is less time left than usual if we join in halfway.
+  function startTimer(prefix, duration, timeLeft = duration) {
     clearUITimer();
     const fill = document.getElementById(prefix + '-timer-fill');
     const text = document.getElementById(prefix + '-timer-text');
     if (!fill || !text) return;
 
-    state.timerStart = Date.now();
+    state.timerStart = Date.now() - (duration - timeLeft) * 1000;
     state.timerDuration = duration * 1000;
 
-    UI.updateTimer(fill, text, 0, state.timerDuration);
+    UI.updateTimer(fill, text, Date.now() - state.timerStart, state.timerDuration);
 
     state.uiTimerHandle = setInterval(() => {
       const elapsed = Date.now() - state.timerStart;
@@ -1075,7 +1097,17 @@
   }
 
   // ── State reset ───────────────────────────────────────────
+  function resetHomeButtons() {
+    $('#btn-create').disabled = false;
+    $('#btn-create').textContent = 'Create Room';
+    $('#btn-join').disabled = false;
+    $('#btn-join').textContent = 'Join';
+  }
+
   function resetState() {
+    forgetSeat(state.reconnectToken);
+    removeSnipeOverlay();
+    resetHomeButtons();
     state.myId = null;
     state.roomCode = null;
     state.isHost = false;
@@ -1093,11 +1125,9 @@
     state.selectedVote = null;
     state.roomState = 'lobby';
     state.reconnectToken = null;
-    state.codeRevealed = true;
+    state.codeRevealed = false;
     state.lastGameOutcome = null;
     if (state.announceTimer) { clearTimeout(state.announceTimer); state.announceTimer = null; }
-    if (state.snipeTimerHandle) { clearInterval(state.snipeTimerHandle); state.snipeTimerHandle = null; }
-    try { localStorage.removeItem(RECONNECT_KEY); } catch {}
     clearUITimer();
   }
 
@@ -1108,7 +1138,7 @@
       const name = $('#input-name').value.trim();
       if (!name) { UI.toast('Enter your name', 'error'); return; }
       state.myName = name;
-      localStorage.setItem('drawmafia_name', name);
+      browserStore.set(NAME_KEY, name);
       AudioEngine.init();
       const btn = $('#btn-create');
       btn.disabled = true;
@@ -1122,7 +1152,7 @@
       if (!name) { UI.toast('Enter your name', 'error'); return; }
       if (!code) { UI.toast('Enter room code', 'error'); return; }
       state.myName = name;
-      localStorage.setItem('drawmafia_name', name);
+      browserStore.set(NAME_KEY, name);
       AudioEngine.init();
       const btn = $('#btn-join');
       btn.disabled = true;
@@ -1244,10 +1274,10 @@
       AudioEngine.init();
       const muted = AudioEngine.toggleMute();
       $('#btn-mute').textContent = muted ? '🔇' : '🔊';
-      localStorage.setItem('drawmafia_muted', muted);
+      browserStore.set(MUTED_KEY, muted);
     };
 
-    if (localStorage.getItem('drawmafia_muted') === 'true') {
+    if (browserStore.get(MUTED_KEY) === 'true') {
       AudioEngine.toggleMute();
       $('#btn-mute').textContent = '🔇';
     }
@@ -1273,8 +1303,7 @@
     DrawCanvas.init(document.getElementById('draw-canvas'));
     connectSocket();
     wireUI();
-    const savedName = localStorage.getItem('drawmafia_name');
-    if (savedName) $('#input-name').value = savedName;
+    $('#input-name').value = browserStore.get(NAME_KEY) || '';
     showScreen('home');
   }
 

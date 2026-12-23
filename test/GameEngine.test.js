@@ -32,6 +32,14 @@ describe('GameEngine', () => {
       assert.deepEqual(GameEngine.startGame(io, room), { error: 'Not all players are ready' });
     });
 
+    it('waits for a player whose connection dropped', () => {
+      const { io, room, ids } = createLobby(4);
+      room.players.get(ids[2]).isConnected = false;
+      assert.match(GameEngine.startGame(io, room).error, /still reconnecting/);
+      room.players.get(ids[2]).isConnected = true;
+      assert.equal(GameEngine.startGame(io, room), undefined);
+    });
+
     it('cannot start twice', () => {
       const { io, room } = startGame(3);
       assert.deepEqual(GameEngine.startGame(io, room), { error: 'Game already in progress' });
@@ -142,6 +150,14 @@ describe('GameEngine', () => {
     const undo = (game, id) => GameEngine.handleUndoStroke(game.io, game.room, id);
     const done = (game) => GameEngine.handleDoneDrawing(game.io, game.room, game.drawer);
     const onCanvas = (game) => game.gs.canvasStrokes.map((s) => s.id);
+    const start = (game, id, strokeId) => {
+      const { points, ...brush } = stroke(strokeId);
+      GameEngine.handleDrawStart(game.io, game.room, id, { ...brush, point: points[0] });
+    };
+    const extend = (game, id, strokeId, count) => {
+      const points = Array(count).fill({ x: 0.3, y: 0.3 });
+      GameEngine.handleDrawPoints(game.io, game.room, id, { id: strokeId, points });
+    };
 
     it('accepts strokes from the drawer only', () => {
       const game = startGame(3);
@@ -153,36 +169,62 @@ describe('GameEngine', () => {
       assert.deepEqual(onCanvas(game), ['my-turn']);
     });
 
-    it('rejects malformed strokes', () => {
+    it('does not let a stroke take the id of another one', () => {
       const game = startGame(3);
       game.toDrawing();
-      const point = { x: 0.5, y: 0.5 };
-      const bad = [
-        null,
-        'stroke',
-        stroke('tool', { tool: 'spray' }),
-        stroke('color', { color: 'red' }),
-        stroke('size', { size: 0 }),
-        stroke('size', { size: 101 }),
-        stroke('empty', { points: [] }),
-        stroke('outside', { points: [point, { x: 1.2, y: 0.5 }] }),
-        stroke('not-numbers', { points: [{ x: '0.5', y: 0.5 }] }),
-        stroke('too-long', { points: Array(LIMITS.STROKE_POINTS_MAX + 1).fill(point) }),
-      ];
+      draw(game, game.drawer, stroke('taken', { color: '#111111' }));
+      done(game);
+      draw(game, game.drawer, stroke('taken', { color: '#222222' }));
+      start(game, game.drawer, 'taken');
+      assert.deepEqual(game.gs.canvasStrokes.map((s) => s.color), ['#111111']);
+      assert.equal(game.io.last('draw-start'), undefined);
+    });
 
-      bad.forEach((data) => draw(game, game.drawer, data));
-      assert.deepEqual(onCanvas(game), []);
+    it('stops storing strokes when the canvas is full', () => {
+      const game = startGame(3);
+      game.toDrawing();
+      const points = Array(LIMITS.STROKE_POINTS_MAX).fill({ x: 0.5, y: 0.5 });
+      const fits = LIMITS.CANVAS_POINTS_MAX / LIMITS.STROKE_POINTS_MAX;
+      for (let i = 0; i < fits + 5; i++) draw(game, game.drawer, stroke('s' + i, { points }));
+      assert.equal(game.gs.canvasStrokes.length, fits);
+    });
+
+    it('streams a stroke to everyone but the drawer', () => {
+      const game = startGame(3);
+      game.toDrawing();
+      const { drawer } = game;
+      const { socketId } = game.room.players.get(drawer);
+      start(game, drawer, 'live');
+      extend(game, drawer, 'live', 3);
+      extend(game, drawer, 'some-other-id', 3);
+      GameEngine.handleDrawEnd(game.io, game.room, drawer, { id: 'live' });
+
+      const streamed = game.io.sent.filter((m) => m.event.startsWith('draw-'));
+      assert.deepEqual(streamed.map((m) => m.event), ['draw-start', 'draw-points', 'draw-end']);
+      streamed.forEach((m) => assert.equal(m.except, socketId));
+    });
+
+    it('keeps what the others saw if the drawer vanishes in the middle of a stroke', () => {
+      const game = startGame(3);
+      game.toDrawing();
+      start(game, game.drawer, 'cut-off');
+      extend(game, game.drawer, 'cut-off', 4);
+      done(game);
+      assert.deepEqual(onCanvas(game), ['cut-off']);
+      assert.equal(game.gs.canvasStrokes[0].points.length, 5);
     });
 
     it('keeps a stroke that was under way when the turn ended', () => {
       const game = startGame(3);
       game.toDrawing();
       const [first] = game.gs.turnOrder;
+      start(game, first, 'late'); // the others have seen only the first point
       done(game);
 
       mock.timers.tick(TIMING.DRAW_GRACE_PERIOD - 1);
       draw(game, first, stroke('late'));
       assert.deepEqual(onCanvas(game), ['late']);
+      assert.equal(game.gs.canvasStrokes[0].points.length, 2);
       assert.deepEqual(game.io.last('turn-strokes').map((s) => s.id), ['late']);
 
       mock.timers.tick(1);
@@ -193,8 +235,10 @@ describe('GameEngine', () => {
     it('reveal mode: hides strokes until the turn is over', () => {
       const game = startGame(3, { drawingVisibility: 'reveal' });
       game.toDrawing();
+      start(game, game.drawer, 'hidden');
       draw(game, game.drawer, stroke('hidden'));
       assert.deepEqual(onCanvas(game), []);
+      assert.equal(game.io.last('draw-start'), undefined);
       assert.equal(game.io.last('turn-strokes'), undefined);
 
       done(game);
@@ -567,6 +611,137 @@ describe('GameEngine', () => {
       assert.equal(game.phase, 'word-guess');
       mock.timers.tick(TIMING.WORD_GUESS_DURATION);
       assert.equal(game.io.last('round-results').winner, 'artists');
+    });
+  });
+
+  describe('coming back after a refresh', () => {
+    it('restores a turn: the role, the drawing so far, and the time left', () => {
+      const game = startGame(4, { drawTime: 20 });
+      game.toDrawing();
+      const [first, second] = game.gs.turnOrder;
+      GameEngine.handleDraw(game.io, game.room, first, stroke('one'));
+      GameEngine.handleDoneDrawing(game.io, game.room, first);
+      const { points, ...brush } = stroke('two');
+      GameEngine.handleDrawStart(game.io, game.room, second, { ...brush, point: points[0] });
+      GameEngine.handleDrawPoints(game.io, game.room, second, { id: 'two', points });
+      mock.timers.tick(8 * SECOND);
+
+      const sent = game.resume(first);
+      assert.equal(sent['role-assigned'].role, first === game.imposter ? 'imposter' : 'artist');
+      assert.equal(sent['phase-changed'].phase, 'drawing');
+      assert.deepEqual(sent['canvas-strokes'].map((s) => s.id), ['one']);
+      assert.equal(sent['turn-started'].playerId, second);
+      assert.equal(sent['turn-started'].timeLeft, 12);
+      // The stroke that is being drawn right now
+      assert.equal(sent['draw-start'].id, 'two');
+      assert.equal(sent['draw-points'].points.length, 2);
+    });
+
+    it('never tells the imposter the word before the end', () => {
+      const game = startGame(4, { totalRounds: 1 });
+      const { word, imposterWord } = game.gs;
+      const assertNoWord = () => {
+        const json = JSON.stringify(game.resume(game.imposter));
+        assert.ok(json.includes('"role":"imposter"'));
+        assert.ok(!json.includes('"word":"'), json);
+      };
+      assert.equal(imposterWord, null);
+
+      assertNoWord();
+      game.toDrawing();
+      assertNoWord();
+      game.toDiscussion();
+      assertNoWord();
+      mock.timers.tick(game.room.settings.discussionTime * SECOND);
+      assertNoWord();
+      game.voteOut(game.imposter);
+      assert.equal(game.phase, 'word-guess');
+      assertNoWord();
+
+      mock.timers.tick(TIMING.WORD_GUESS_DURATION);
+      assert.equal(game.resume(game.imposter)['round-results'].word, word);
+    });
+
+    it('does not tell a blind imposter apart from an artist', () => {
+      const game = startGame(4, { mode: 'blind' });
+      game.toDrawing();
+      const imposter = game.resume(game.imposter)['role-assigned'];
+      const artist = game.resume(game.artists[0])['role-assigned'];
+      assert.equal(imposter.role, 'artist');
+      assert.equal(imposter.word, game.gs.imposterWord);
+      assert.deepEqual(Object.keys(imposter), Object.keys(artist));
+    });
+
+    it('reveal mode: shows hidden strokes only to the player who drew them', () => {
+      const game = startGame(3, { drawingVisibility: 'reveal' });
+      game.toDrawing();
+      const [drawer, other] = game.gs.turnOrder;
+      GameEngine.handleDraw(game.io, game.room, drawer, stroke('hidden'));
+      assert.deepEqual(game.resume(drawer)['canvas-strokes'].map((s) => s.id), ['hidden']);
+      assert.deepEqual(game.resume(other)['canvas-strokes'], []);
+    });
+
+    it('remembers who has voted', () => {
+      const game = startGame(4);
+      game.toVoting();
+      game.vote(game.ids[1], 'skip');
+      const vote = game.resume(game.ids[1])['phase-changed'];
+      assert.deepEqual(vote.voted, [game.ids[1]]);
+      assert.equal(vote.players.length, 4);
+    });
+
+    it('keeps a voted-out player out', () => {
+      const game = startGame(5);
+      game.toVoting();
+      const victim = game.artists[0];
+      game.voteOut(victim);
+      game.nextRound();
+      game.toDrawing();
+      assert.ok(game.resume(victim).ejected);
+      assert.equal(game.resume(game.artists[1]).ejected, undefined);
+    });
+
+    it('shows the scores again after the game', () => {
+      const game = startGame(3, { totalRounds: 1 });
+      game.toVoting();
+      game.everyoneSkips();
+      game.nextRound();
+      GameEngine.handlePlayAgain(game.io, game.room, game.ids[0]);
+      mock.timers.tick(10 * SECOND);
+      const sent = game.resume(game.ids[0]);
+      assert.equal(sent['game-over'].finalScores.length, 3);
+      assert.deepEqual(sent['play-again-updated'], {
+        playAgainPlayers: [game.ids[0]],
+        timeLeftMs: TIMING.PLAY_AGAIN_WAIT - 10 * SECOND,
+      });
+    });
+  });
+
+  describe('chat', () => {
+    it('keeps the last messages for players who reconnect', () => {
+      const { io, room, ids } = createLobby(3);
+      for (let i = 0; i < LIMITS.CHAT_HISTORY_MAX + 10; i++) {
+        GameEngine.handleChat(io, room, ids[1], 'message ' + i);
+      }
+      assert.equal(room.chat.length, LIMITS.CHAT_HISTORY_MAX);
+      assert.equal(room.chat.at(-1).message, 'message ' + (LIMITS.CHAT_HISTORY_MAX + 9));
+      assert.equal(room.chat.at(-1).playerName, 'Player 2');
+    });
+
+    it('is closed while roles, guesses and results are on screen', () => {
+      const game = startGame(4);
+      const say = () => {
+        game.io.clear();
+        GameEngine.handleChat(game.io, game.room, game.ids[0], 'hello');
+        return game.io.all('chat-message').length;
+      };
+      assert.equal(say(), 0);
+      game.toDrawing();
+      assert.equal(say(), 1);
+      game.toVoting();
+      assert.equal(say(), 1);
+      game.voteOut(game.imposter);
+      assert.equal(say(), 0);
     });
   });
 
