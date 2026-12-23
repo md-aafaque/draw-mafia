@@ -43,7 +43,7 @@ const UI = (() => {
       avatar.style.background = getPlayerColor(p.id);
 
       const name = el('span', 'player-name', escapeHtml(p.name));
-      const tags = el('span');
+      const tags = el('span', 'player-tags');
 
       if (p.id === myId) {
         tags.appendChild(el('span', 'player-tag tag-you', 'You'));
@@ -124,10 +124,13 @@ const UI = (() => {
     defs.forEach((d) => {
       const item = el('div', 'setting-item');
       const label = el('label', '', d.label);
+      const inputId = 'setting-' + d.key;
+      label.htmlFor = inputId;
       item.appendChild(label);
 
       if (d.type === 'select') {
         const sel = el('select');
+        sel.id = inputId;
         sel.disabled = !isHost;
         d.options.forEach((o) => {
           const opt = el('option', '', o.label);
@@ -142,6 +145,7 @@ const UI = (() => {
       } else if (d.type === 'range') {
         const valSpan = el('span', 'setting-val', settings[d.key]);
         const range = el('input');
+        range.id = inputId;
         range.type = 'range';
         range.min = d.min;
         range.max = d.max;
@@ -161,6 +165,7 @@ const UI = (() => {
       } else if (d.type === 'checkbox') {
         const wrap = el('div', 'setting-checkbox-wrap');
         const checkbox = el('input');
+        checkbox.id = inputId;
         checkbox.type = 'checkbox';
         checkbox.checked = !!settings[d.key];
         checkbox.disabled = !isHost;
@@ -176,8 +181,6 @@ const UI = (() => {
       container.appendChild(item);
     });
   }
-
-
 
   function renderScoreboard(container, finalScores) {
     container.innerHTML = '';
@@ -200,7 +203,7 @@ const UI = (() => {
       container.innerHTML = '<p style="color:var(--muted);text-align:center;">No leaderboard data yet</p>';
       return;
     }
-    const title = el('h3', 'leaderboard-title', 'All-Time Leaderboard');
+    const title = el('h2', 'leaderboard-title', 'All-Time Leaderboard');
     container.appendChild(title);
     const medals = ['🏆', '🥈', '🥉'];
     entries.forEach((entry, i) => {
@@ -224,6 +227,11 @@ const UI = (() => {
     fillEl.classList.remove('warn', 'danger');
     if (pct < 20) fillEl.classList.add('danger');
     else if (pct < 50) fillEl.classList.add('warn');
+  }
+
+  // Marks one button of a group as the chosen one.
+  function press(buttons, chosen) {
+    buttons.forEach((b) => b.setAttribute('aria-pressed', String(b === chosen)));
   }
 
   function toast(message, type) {
@@ -261,10 +269,10 @@ const UI = (() => {
     renderPlayerList,
     renderChat,
     renderSettings,
-
     renderScoreboard,
     renderLeaderboard,
     updateTimer,
+    press,
     toast,
     escapeHtml,
     initParticles,
