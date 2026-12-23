@@ -162,6 +162,8 @@ function setupSocket(io) {
           player: sanitizedPlayer,
           room: RoomManager.getSanitizedRoom(roomCode),
         });
+
+        GameEngine.handleGameOverJoin(io, RoomManager.getRoom(roomCode), playerId);
       } catch (err) {
         console.error('[join-room]', err);
         emitError(socket, 'INTERNAL', 'An internal error occurred');
@@ -194,6 +196,8 @@ function setupSocket(io) {
         io.to(roomCode).emit('room-updated', {
           room: RoomManager.getSanitizedRoom(roomCode),
         });
+
+        GameEngine.handleGameOverLeave(io, room, playerId);
       } catch (err) {
         console.error('[leave-room]', err);
         emitError(socket, 'INTERNAL', 'An internal error occurred');
@@ -591,7 +595,7 @@ function setupSocket(io) {
 
         const { roomCode, room, playerId, newHost, disconnected } = result;
 
-        if (disconnected || !room.gameState) {
+        if (disconnected) {
           socket.to(roomCode).emit('player-left', {
             playerId,
             newHost: newHost || null,
@@ -600,40 +604,25 @@ function setupSocket(io) {
           io.to(roomCode).emit('room-updated', {
             room: RoomManager.getSanitizedRoom(roomCode),
           });
+
+          GameEngine.handleGameOverLeave(io, room, playerId);
           return;
         }
 
-        GameEngine.handleDisconnect(io, room, playerId);
-
-        const wasHost = playerId === room.host;
-        if (wasHost) {
-          let newHostId = null;
-          for (const [id, p] of room.players) {
-            if (p.isConnected) {
-              newHostId = id;
-              break;
-            }
-          }
-          if (!newHostId && room.players.size > 0) {
-            const [firstId] = room.players.keys();
-            newHostId = firstId;
-          }
-          if (newHostId) {
-            for (const [, p] of room.players) {
-              p.isHost = false;
-            }
-            const h = room.players.get(newHostId);
-            if (h) h.isHost = true;
-            room.host = newHostId;
-            io.to(roomCode).emit('host-changed', { newHostId });
-          }
+        if (!Array.from(room.players.values()).some((p) => p.isConnected)) {
+          GameEngine.abandonGame(room);
+          return;
         }
+
+        if (newHost) io.to(roomCode).emit('host-changed', { newHostId: newHost });
 
         socket.to(roomCode).emit('player-disconnected', { playerId });
 
         io.to(roomCode).emit('room-updated', {
           room: RoomManager.getSanitizedRoom(roomCode),
         });
+
+        GameEngine.handlePlayerLeft(io, room, playerId);
       } catch (err) {
         console.error('[disconnect]', err);
       }
