@@ -85,19 +85,19 @@ graph TB
 
 ### Server Core
 
-#### [NEW] [package.json](file:///c:/Users/aafaq/OneDrive/Desktop/Projects/draw-mafia/package.json)
+#### [NEW] [package.json](package.json)
 - Project metadata, scripts (`npm start`, `npm run dev`)
 - Dependencies: `express`, `socket.io`
 - Dev dependency: `nodemon`
 
-#### [NEW] [server.js](file:///c:/Users/aafaq/OneDrive/Desktop/Projects/draw-mafia/server.js)
+#### [NEW] [server.js](server.js)
 - Express app serving static files from `/public`
 - Socket.IO server attached to HTTP server
 - Imports and wires up all server modules
 
 ---
 
-#### [NEW] [src/RoomManager.js](file:///c:/Users/aafaq/OneDrive/Desktop/Projects/draw-mafia/src/RoomManager.js)
+#### [NEW] [src/RoomManager.js](src/RoomManager.js)
 - `createRoom(hostId, hostName, settings)` → 6-char room code
 - `joinRoom(roomCode, playerId, playerName)` → adds player
 - `leaveRoom(roomCode, playerId)` → handles disconnects + host migration
@@ -106,7 +106,7 @@ graph TB
 - `kickPlayer(roomCode, hostId, targetId)` → host kicks a player
 - In-memory `Map<roomCode, Room>` with auto-cleanup
 
-#### [NEW] [src/GameEngine.js](file:///c:/Users/aafaq/OneDrive/Desktop/Projects/draw-mafia/src/GameEngine.js)
+#### [NEW] [src/GameEngine.js](src/GameEngine.js)
 - `startGame(room)` — assigns roles based on game mode:
   - *Classic*: imposter(s) get no word, artists get the word
   - *Blind Imposter*: imposter(s) get a related-but-different word, artists get the main word
@@ -119,13 +119,13 @@ graph TB
 - `nextRound(room)` — resets canvas, reassigns roles
 - `calculateScores(room, result)` — mode-aware scoring
 
-#### [NEW] [src/WordBank.js](file:///c:/Users/aafaq/OneDrive/Desktop/Projects/draw-mafia/src/WordBank.js)
+#### [NEW] [src/WordBank.js](src/WordBank.js)
 - Loads words from JSON
 - `getRandomWord(category?)` — for Classic mode
 - `getWordPair(category?)` — for Blind Imposter mode, returns `{artistWord, imposterWord}` from same category
 - Tracks used words per game session to avoid repeats
 
-#### [NEW] [src/words.json](file:///c:/Users/aafaq/OneDrive/Desktop/Projects/draw-mafia/src/words.json)
+#### [NEW] [src/words.json](src/words.json)
 - Categorized word lists for Classic mode (200+ words)
 - **Paired words** for Blind Imposter mode — same category, visually distinct:
   ```
@@ -136,7 +136,7 @@ graph TB
   Actions: ["Swimming", "Diving"], ["Dancing", "Running"], ["Flying", "Falling"]
   ```
 
-#### [NEW] [src/SocketHandler.js](file:///c:/Users/aafaq/OneDrive/Desktop/Projects/draw-mafia/src/SocketHandler.js)
+#### [NEW] [src/SocketHandler.js](src/SocketHandler.js)
 - Maps all Socket.IO events to RoomManager/GameEngine methods
 - Events: `create-room`, `join-room`, `leave-room`, `start-game`, `draw`, `chat-message`, `cast-vote`, `guess-word`, `update-settings`, `kick-player`
 - Handles connection/disconnection lifecycle
@@ -145,13 +145,13 @@ graph TB
 
 ### Client
 
-#### [NEW] [public/index.html](file:///c:/Users/aafaq/OneDrive/Desktop/Projects/draw-mafia/public/index.html)
+#### [NEW] [public/index.html](public/index.html)
 - Single-page app with screen sections (home, lobby, game, results)
 - HTML5 Canvas element for drawing
 - Chat panel, player list, voting cards, drawing tools
 - Audio elements for SFX
 
-#### [NEW] [public/css/style.css](file:///c:/Users/aafaq/OneDrive/Desktop/Projects/draw-mafia/public/css/style.css)
+#### [NEW] [public/css/style.css](public/css/style.css)
 - **Dark theme** with neon accent palette (cyberpunk/detective aesthetic)
 - Glassmorphism panels with subtle backdrop-blur
 - Smooth screen transitions and micro-animations
@@ -161,13 +161,13 @@ graph TB
 - Voting card hover effects
 - Timer bar animation
 
-#### [NEW] [public/js/app.js](file:///c:/Users/aafaq/OneDrive/Desktop/Projects/draw-mafia/public/js/app.js)
+#### [NEW] [public/js/app.js](public/js/app.js)
 - Main controller: screen management, socket connection, game state
 - Event listeners for all UI interactions
 - Socket.IO event handlers for incoming game updates
 - Phase transitions with animations
 
-#### [NEW] [public/js/canvas.js](file:///c:/Users/aafaq/OneDrive/Desktop/Projects/draw-mafia/public/js/canvas.js)
+#### [NEW] [public/js/canvas.js](public/js/canvas.js)
 - HTML5 Canvas drawing engine
 - Tools: pen, eraser
 - Color palette (preset colors + custom picker)
@@ -178,7 +178,7 @@ graph TB
 - Undo last stroke (own strokes only, current turn)
 - Canvas lock/unlock based on turn
 
-#### [NEW] [public/js/ui.js](file:///c:/Users/aafaq/OneDrive/Desktop/Projects/draw-mafia/public/js/ui.js)
+#### [NEW] [public/js/ui.js](public/js/ui.js)
 - DOM manipulation helpers
 - Player list with turn/role indicators
 - Chat message rendering
@@ -187,7 +187,7 @@ graph TB
 - Toast notifications
 - Settings panel rendering
 
-#### [NEW] [public/js/audio.js](file:///c:/Users/aafaq/OneDrive/Desktop/Projects/draw-mafia/public/js/audio.js)
+#### [NEW] [public/js/audio.js](public/js/audio.js)
 - Web Audio API sound engine
 - Synthesized sound effects (no external files needed):
   - **Tick** — timer countdown
