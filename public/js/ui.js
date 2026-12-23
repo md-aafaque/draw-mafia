@@ -34,7 +34,8 @@ const UI = (() => {
 
     players.forEach((p) => {
       const classNames = ['player-item'];
-      if (p.isConnected === false) classNames.push('disconnected');
+      const isGone = p.hasLeft || p.isConnected === false;
+      if (isGone || p.isEjected) classNames.push('disconnected');
       if (p.id === currentTurnId) classNames.push('active-turn');
       if (p.ready) classNames.push('ready');
       const item = el('div', classNames.join(' '));
@@ -50,8 +51,10 @@ const UI = (() => {
       if (p.isHost) {
         tags.appendChild(el('span', 'player-tag tag-host', 'Host'));
       }
-      if (p.isConnected === false) {
+      if (isGone) {
         tags.appendChild(el('span', 'player-tag tag-disconnected', 'DC'));
+      } else if (p.isEjected) {
+        tags.appendChild(el('span', 'player-tag tag-disconnected', 'Out'));
       }
       if (p.ready && !p.isHost) {
         tags.appendChild(el('span', 'player-tag tag-ready', 'Ready'));
@@ -79,7 +82,7 @@ const UI = (() => {
     } else {
       const nameSpan = el('span', 'msg-name', escapeHtml(message.playerName) + ':');
       msgEl.appendChild(nameSpan);
-      msgEl.appendChild(document.createTextNode(' ' + escapeHtml(message.message)));
+      msgEl.appendChild(document.createTextNode(' ' + message.message));
     }
     const nearBottom = container.scrollTop + container.clientHeight >= container.scrollHeight - 40;
     container.appendChild(msgEl);
@@ -113,7 +116,7 @@ const UI = (() => {
         { value: 'places', label: 'Places' }, { value: 'actions', label: 'Actions' },
       ]},
       { key: 'imposterCount', label: 'Imposters', type: 'select', options: [
-        { value: 1, label: '1' }, { value: 2, label: '2' },
+        { value: 1, label: '1' }, { value: 2, label: '2 (6+ players)' },
       ]},
     ];
 

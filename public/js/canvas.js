@@ -190,12 +190,17 @@ const DrawCanvas = (() => {
       if (onDrawEndCallback) onDrawEndCallback({ id: currentStroke.id });
     }
 
-    if (currentStroke.points.length > 1) {
-      myStrokes.push(currentStroke);
-      if (allStrokes.length < MAX_STROKES) allStrokes.push(currentStroke);
-      if (onStrokeCallback) onStrokeCallback(currentStroke);
-    }
+    myStrokes.push(currentStroke);
+    upsertStroke(currentStroke);
+    if (onStrokeCallback) onStrokeCallback(currentStroke);
     currentStroke = null;
+  }
+
+  // Replace the stroke with this id if we have it, otherwise add it.
+  function upsertStroke(stroke) {
+    const index = allStrokes.findIndex((s) => s.id === stroke.id);
+    if (index !== -1) allStrokes[index] = stroke;
+    else if (allStrokes.length < MAX_STROKES) allStrokes.push(stroke);
   }
 
   function disableDrawing() {
@@ -208,9 +213,7 @@ const DrawCanvas = (() => {
 
   function redrawCanvas() {
     drawAllStrokes(ctx, allStrokes);
-    if (currentStroke && currentStroke.points.length > 1) {
-      drawStroke(ctx, currentStroke);
-    }
+    if (currentStroke) drawStroke(ctx, currentStroke);
     if (activeRemoteStroke && activeRemoteStroke.points.length >= 1) {
       drawStroke(ctx, activeRemoteStroke);
     }
@@ -295,9 +298,9 @@ const DrawCanvas = (() => {
   function handleDrawEnd(data) {
     if (!activeRemoteStroke) return;
     if (data && data.id && activeRemoteStroke.id !== data.id) return;
-    if (activeRemoteStroke.points.length > 1) {
-      if (allStrokes.length < MAX_STROKES) allStrokes.push(activeRemoteStroke);
-    }
+    // Our own strokes come back too, and we already have the full version.
+    const known = allStrokes.some((s) => s.id === activeRemoteStroke.id);
+    if (!known) upsertStroke(activeRemoteStroke);
     activeRemoteStroke = null;
     redraw();
   }
@@ -308,26 +311,19 @@ const DrawCanvas = (() => {
 
   // ── Complete stroke handlers (reveal mode / server storage) ──
 
-  function addRemoteStroke(stroke) {
-    if (!stroke || typeof stroke !== 'object') return;
-    if (!Array.isArray(stroke.points) || stroke.points.length === 0) return;
-    if (typeof stroke.color !== 'string' || typeof stroke.size !== 'number') return;
-    for (const pt of stroke.points) {
-      if (!pt || typeof pt.x !== 'number' || typeof pt.y !== 'number') return;
-    }
-    if (allStrokes.length < MAX_STROKES) allStrokes.push(stroke);
-    drawStroke(ctx, stroke);
+  function isStroke(s) {
+    return !!s && Array.isArray(s.points) && s.points.length > 0;
   }
 
   function revealTurnStrokes(strokes) {
-    const existingIds = new Set(allStrokes.map((s) => s.id));
-    strokes.forEach((s) => {
-      if (s && s.id && !existingIds.has(s.id) && allStrokes.length < MAX_STROKES) {
-        allStrokes.push(s);
-        existingIds.add(s.id);
-      }
-    });
-    drawAllStrokes(ctx, allStrokes);
+    strokes.filter(isStroke).forEach(upsertStroke);
+    redrawCanvas();
+  }
+
+  // The server's copy of the whole canvas replaces ours.
+  function setStrokes(strokes) {
+    allStrokes = (Array.isArray(strokes) ? strokes : []).filter(isStroke).slice(0, MAX_STROKES);
+    redrawCanvas();
   }
 
   // ── Palette & tools ───────────────────────────────────────
@@ -397,6 +393,7 @@ const DrawCanvas = (() => {
 
   function enableDrawing() {
     drawingEnabled = true;
+    myStrokes = []; // undo only reaches back to the start of this turn
     updateCursor();
   }
 
@@ -454,7 +451,7 @@ const DrawCanvas = (() => {
     setSize,
     setTool,
     setLiveStreaming,
-    addRemoteStroke,
+    setStrokes,
     handleDrawStart,
     handleDrawPoints,
     handleDrawEnd,
