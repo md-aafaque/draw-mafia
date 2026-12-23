@@ -10,6 +10,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
 </head>
 <body>
+<main>
 
   <!-- ═══════════════════ HOME SCREEN ═══════════════════ -->
   <section id="screen-home" class="screen active">
@@ -19,11 +20,11 @@
         <img src="/logo/logo-with-bottom-text-nobg.png" alt="Draw Mafia" class="logo-img">
       </div>
       <div class="home-form">
-        <input type="text" id="input-name" class="input" placeholder="Enter your name" maxlength="20" autocomplete="off">
+        <input type="text" id="input-name" class="input" placeholder="Enter your name" aria-label="Your name" maxlength="20" autocomplete="off">
         <button id="btn-create" class="btn btn-primary btn-lg">Create Room</button>
         <div class="divider"><span>or join a room</span></div>
         <div class="join-row">
-          <input type="text" id="input-code" class="input input-code" placeholder="000000" maxlength="6" autocomplete="off" inputmode="numeric" pattern="[0-9]*">
+          <input type="text" id="input-code" class="input input-code" placeholder="000000" aria-label="Room code" maxlength="6" autocomplete="off" inputmode="numeric" pattern="[0-9]*">
           <button id="btn-join" class="btn btn-secondary">Join</button>
         </div>
       </div>
@@ -52,7 +53,7 @@
         </div>
         <div class="panel glass">
           <h3 class="panel-title">Players</h3>
-          <div id="lobby-players" class="player-list"></div>
+          <div id="lobby-players" class="player-list" tabindex="0"></div>
         </div>
         <div class="lobby-actions">
           <button id="btn-ready" class="btn btn-secondary" style="display:none">Ready</button>
@@ -67,9 +68,9 @@
         </div>
         <div class="panel glass chat-panel">
           <h3 class="panel-title">Chat</h3>
-          <div id="chat-lobby" class="chat-messages"></div>
+          <div id="chat-lobby" class="chat-messages" role="log" aria-label="Chat" tabindex="0"></div>
           <div class="chat-input-wrap">
-            <input type="text" id="chat-in-lobby" class="input chat-input" placeholder="Type a message..." maxlength="200">
+            <input type="text" id="chat-in-lobby" class="input chat-input" placeholder="Type a message..." aria-label="Message" maxlength="200">
             <button id="btn-chat-lobby" class="btn-icon btn-send">Send</button>
           </div>
         </div>
@@ -109,9 +110,9 @@
           <h4 class="sidebar-title">Players</h4>
           <div id="g-players" class="player-list player-list-compact"></div>
         </aside>
-        <main class="game-center">
-          <canvas id="draw-canvas" width="800" height="500"></canvas>
-          <div id="turn-banner" class="turn-banner" style="display:none">
+        <div class="game-center">
+          <canvas id="draw-canvas" width="800" height="500" role="img" aria-label="The shared drawing"></canvas>
+          <div id="turn-banner" class="turn-banner" role="status" style="display:none">
             <span id="turn-banner-text"></span>
           </div>
           <div id="disc-overlay" class="disc-overlay" style="display:none">
@@ -133,30 +134,30 @@
           <div id="mobile-players-overlay" class="mobile-overlay" style="display:none">
             <div class="mobile-overlay-header">
               <h4>Players</h4>
-              <button id="btn-close-mobile-players" class="btn-icon">✕</button>
+              <button id="btn-close-mobile-players" class="btn-icon" aria-label="Close">✕</button>
             </div>
             <div id="g-players-mobile" class="player-list"></div>
           </div>
           <div id="mobile-chat-overlay" class="mobile-overlay" style="display:none">
             <div class="mobile-overlay-header">
               <h4>Chat</h4>
-              <button id="btn-close-mobile-chat" class="btn-icon">✕</button>
+              <button id="btn-close-mobile-chat" class="btn-icon" aria-label="Close">✕</button>
             </div>
-            <div id="chat-game-mobile" class="chat-messages"></div>
+            <div id="chat-game-mobile" class="chat-messages" role="log" aria-label="Chat" tabindex="0"></div>
             <div class="chat-input-wrap">
-              <input type="text" id="chat-in-game-mobile" class="input chat-input" placeholder="Type..." maxlength="200">
+              <input type="text" id="chat-in-game-mobile" class="input chat-input" placeholder="Type..." aria-label="Message" maxlength="200">
               <button id="btn-chat-game-mobile" class="btn-icon btn-send">Send</button>
             </div>
           </div>
           <!-- Mobile toggle buttons -->
           <button id="btn-mobile-players" class="mobile-toggle-btn mobile-toggle-players" style="display:none" title="Players">👥</button>
           <button id="btn-mobile-chat" class="mobile-toggle-btn mobile-toggle-chat" style="display:none" title="Chat">💬</button>
-        </main>
+        </div>
         <aside class="game-sidebar game-sidebar-right">
           <div class="chat-panel">
-            <div id="chat-game" class="chat-messages"></div>
+            <div id="chat-game" class="chat-messages" role="log" aria-label="Chat" tabindex="0"></div>
             <div class="chat-input-wrap">
-              <input type="text" id="chat-in-game" class="input chat-input" placeholder="Type a message..." maxlength="200">
+              <input type="text" id="chat-in-game" class="input chat-input" placeholder="Type a message..." aria-label="Message" maxlength="200">
               <button id="btn-chat-game" class="btn-icon btn-send">Send</button>
             </div>
           </div>
@@ -165,13 +166,13 @@
       <div class="game-bottom">
         <div id="draw-tools" class="draw-tools" style="display:none">
           <div id="palette" class="palette"></div>
-          <input type="color" id="pick-color" value="#000000" class="pick-color">
+          <input type="color" id="pick-color" value="#000000" class="pick-color" aria-label="Other color">
           <div class="size-group">
-            <button class="btn-size" data-size="3" title="Small">S</button>
-            <button class="btn-size active" data-size="8" title="Medium">M</button>
-            <button class="btn-size" data-size="15" title="Large">L</button>
+            <button class="btn-size" data-size="3" title="Small" aria-pressed="false">S</button>
+            <button class="btn-size" data-size="8" title="Medium" aria-pressed="true">M</button>
+            <button class="btn-size" data-size="15" title="Large" aria-pressed="false">L</button>
           </div>
-          <button id="btn-eraser" class="btn-tool">Eraser</button>
+          <button id="btn-eraser" class="btn-tool" aria-pressed="false">Eraser</button>
           <button id="btn-undo" class="btn-tool">Undo</button>
           <button id="btn-done" class="btn btn-primary btn-sm">Done</button>
         </div>
@@ -192,7 +193,7 @@
   </section>
 
   <!-- ═══════════════════ RESULTS SCREEN ═══════════════════ -->
-  <section id="screen-results" class="screen">
+  <section id="screen-results" class="screen" tabindex="0">
     <div class="results-container">
       <img src="/logo/draw-mafia-logo-nobg.png" alt="Draw Mafia" class="screen-icon-logo">
       <h1 id="res-title" class="res-title">Artists Win!</h1>
@@ -203,7 +204,7 @@
         <p id="res-snipe-note" class="res-snipe-note" style="display:none">The imposter missed the snipe!</p>
       </div>
       <div id="res-votes" class="res-votes" style="display:none">
-        <h4 class="res-votes-title">Vote Breakdown</h4>
+        <h2 class="res-votes-title">Vote Breakdown</h2>
         <div id="res-votes-list" class="res-votes-list"></div>
       </div>
       <div id="res-scores" class="res-scores"></div>
@@ -238,8 +239,10 @@
 
   <!-- ═══════════════════ OFFLINE BANNER, TOAST & MUTE ═══════════════════ -->
   <div id="offline-banner" class="offline-banner" role="status"></div>
-  <div id="toasts" class="toast-container"></div>
-  <button id="btn-mute" class="mute-btn" title="Toggle sound">🔊</button>
+  <div id="toasts" class="toast-container" role="status"></div>
+  <button id="btn-mute" class="mute-btn" title="Toggle sound" aria-label="Mute" aria-pressed="false">🔊</button>
+
+</main>
 
   <script src="/socket.io/socket.io.js"></script>
   <script src="/js/audio.js"></script>

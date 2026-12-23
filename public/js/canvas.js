@@ -4,7 +4,6 @@
 
 const DrawCanvas = (() => {
   let canvas, ctx;
-  let discCanvas, discCtx;
   let drawingEnabled = false;
   let isDrawing = false;
   let currentColor = '#000000';
@@ -32,17 +31,24 @@ const DrawCanvas = (() => {
   let onDrawEndCallback = null;
   let onStrokeCallback = null;
 
-  const COLORS = [
-    '#000000', '#ffffff', '#ff4060', '#ff8c00', '#ffcc00', '#00e87b',
-    '#00cfff', '#7c5cff', '#ff69b4', '#40e0d0', '#8b4513',
-    '#808080',
-  ];
+  const COLORS = {
+    Black: '#000000',
+    White: '#ffffff',
+    Red: '#ff4060',
+    Orange: '#ff8c00',
+    Yellow: '#ffcc00',
+    Green: '#00e87b',
+    Blue: '#00cfff',
+    Purple: '#7c5cff',
+    Pink: '#ff69b4',
+    Turquoise: '#40e0d0',
+    Brown: '#8b4513',
+    Gray: '#808080',
+  };
 
   function init(canvasEl) {
     canvas = canvasEl;
     ctx = canvas.getContext('2d');
-    discCanvas = null;
-    discCtx = null;
     devicePixelRatio = window.devicePixelRatio || 1;
     resize();
     window.addEventListener('resize', resize);
@@ -53,11 +59,7 @@ const DrawCanvas = (() => {
 
   function resize() {
     fitCanvas(canvas, ctx);
-    if (discCanvas && discCtx) fitCanvas(discCanvas, discCtx);
     redraw();
-  }
-
-  function resizeDiscCanvas() {
   }
 
   function fitCanvas(c, cCtx) {
@@ -283,7 +285,6 @@ const DrawCanvas = (() => {
 
   function redraw() {
     drawAllStrokes(ctx, allStrokes);
-    if (discCtx) drawAllStrokes(discCtx, allStrokes);
   }
 
   // ── Remote stroke handlers (live streaming) ───────────────
@@ -344,17 +345,15 @@ const DrawCanvas = (() => {
     const palette = document.getElementById('palette');
     if (!palette) return;
     palette.innerHTML = '';
-    COLORS.forEach((c) => {
-      const swatch = UI.el('div', 'color-swatch' + (c === currentColor ? ' active' : ''));
-      swatch.style.background = c;
-      if (c === '#000000') swatch.style.border = '2px solid #555';
-      swatch.onclick = () => {
-        setColor(c);
-        palette.querySelectorAll('.color-swatch').forEach((s) => s.classList.remove('active'));
-        swatch.classList.add('active');
-      };
+    Object.entries(COLORS).forEach(([name, color]) => {
+      const swatch = UI.el('button', 'color-swatch');
+      swatch.style.background = color;
+      swatch.dataset.color = color;
+      swatch.title = name;
+      swatch.onclick = () => setColor(color);
       palette.appendChild(swatch);
     });
+    updateToolUI();
   }
 
   function setColor(c) { currentColor = c; currentTool = 'pen'; updateToolUI(); updateCursor(); }
@@ -363,7 +362,10 @@ const DrawCanvas = (() => {
 
   function updateToolUI() {
     const eraserBtn = document.getElementById('btn-eraser');
-    if (eraserBtn) eraserBtn.classList.toggle('active', currentTool === 'eraser');
+    if (eraserBtn) eraserBtn.setAttribute('aria-pressed', String(currentTool === 'eraser'));
+
+    const swatches = Array.from(document.querySelectorAll('.color-swatch'));
+    UI.press(swatches, swatches.find((s) => s.dataset.color === currentColor));
   }
 
   function isTouchDevice() {
@@ -439,8 +441,7 @@ const DrawCanvas = (() => {
       pointBufferTimer = null;
     }
     pointBuffer = [];
-    drawAllStrokes(ctx, allStrokes);
-    if (discCtx) drawAllStrokes(discCtx, allStrokes);
+    redraw();
   }
 
   function onStroke(cb) { onStrokeCallback = cb; }
@@ -452,7 +453,6 @@ const DrawCanvas = (() => {
   return {
     init,
     resize,
-    resizeDiscCanvas,
     enableDrawing,
     disableDrawing,
     flushCurrentStroke,
@@ -473,6 +473,5 @@ const DrawCanvas = (() => {
     onDrawPoints,
     onDrawEnd,
     getStrokes,
-    COLORS,
   };
 })();

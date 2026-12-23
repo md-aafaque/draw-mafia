@@ -607,13 +607,10 @@
     const votePlayers = data.players;
     const container = $('#vote-cards-inline');
 
-    function onVoteSelect(playerId) {
+    renderInlineVoteCards(container, votePlayers, (playerId) => {
       state.selectedVote = playerId;
-      renderInlineVoteCards(container, votePlayers, playerId, onVoteSelect);
       $('#btn-confirm-vote-inline').disabled = false;
-    }
-
-    renderInlineVoteCards(container, votePlayers, null, onVoteSelect);
+    });
 
     $('#btn-confirm-vote-inline').disabled = true;
     $('#btn-skip-vote-inline').disabled = false;
@@ -646,11 +643,12 @@
     updateInlineVoteCount();
   }
 
-  function renderInlineVoteCards(container, players, selectedId, onselect) {
+  function renderInlineVoteCards(container, players, onselect) {
     container.innerHTML = '';
     players.forEach((p) => {
-      const card = UI.el('div', 'vote-card-inline' + (p.id === selectedId ? ' selected' : '') + (p.id === state.myId ? ' voted' : ''));
-      if (p.id === state.myId) card.style.pointerEvents = 'none';
+      const card = UI.el('button', 'vote-card-inline');
+      card.disabled = p.id === state.myId;
+      card.setAttribute('aria-pressed', 'false');
 
       const avatar = UI.el('div', 'vci-avatar', (p.name || '?')[0].toUpperCase());
       avatar.style.background = UI.getPlayerColor(p.id);
@@ -659,9 +657,10 @@
       card.appendChild(avatar);
       card.appendChild(name);
 
-      if (p.id !== state.myId) {
-        card.onclick = () => onselect(p.id);
-      }
+      card.onclick = () => {
+        UI.press(container.querySelectorAll('.vote-card-inline'), card);
+        onselect(p.id);
+      };
 
       container.appendChild(card);
     });
@@ -670,7 +669,7 @@
   function disableInlineVoteUI() {
     $('#btn-confirm-vote-inline').disabled = true;
     $('#btn-skip-vote-inline').disabled = true;
-    document.querySelectorAll('.vote-card-inline').forEach((c) => { c.style.pointerEvents = 'none'; });
+    document.querySelectorAll('.vote-card-inline').forEach((c) => { c.disabled = true; });
     const snipeBtn = $('#btn-snipe');
     if (snipeBtn) snipeBtn.style.display = 'none';
   }
@@ -701,7 +700,10 @@
     const emitEvent = opts.emitEvent || 'snipe';
     const overlay = UI.el('div', 'snipe-overlay');
     const inner = UI.el('div', 'snipe-dialog glass');
-    inner.innerHTML = '<img src="/logo/draw-mafia-logo-nobg.png" alt="Draw Mafia" class="screen-icon-logo"><h3>' + title + '</h3><p>' + subtitle + '</p>';
+    inner.setAttribute('role', 'dialog');
+    inner.setAttribute('aria-modal', 'true');
+    inner.setAttribute('aria-label', title);
+    inner.innerHTML = '<img src="/logo/draw-mafia-logo-nobg.png" alt="" class="screen-icon-logo"><h3>' + title + '</h3><p>' + subtitle + '</p>';
 
     let timerWrap = null;
     if (opts.duration) {
@@ -714,14 +716,13 @@
     const input = UI.el('input', 'input snipe-input');
     input.type = 'text';
     input.placeholder = 'Type your guess...';
+    input.setAttribute('aria-label', 'Your guess');
     input.maxLength = 50;
     input.autocomplete = 'off';
     const submitBtn = UI.el('button', 'btn btn-danger', btnText);
     inputWrap.appendChild(input);
     inputWrap.appendChild(submitBtn);
     inner.appendChild(inputWrap);
-    const cancelBtn = UI.el('button', 'btn btn-ghost', 'Cancel');
-    inner.appendChild(cancelBtn);
     overlay.appendChild(inner);
     document.body.appendChild(overlay);
 
@@ -746,8 +747,15 @@
 
     submitBtn.onclick = submit;
     input.onkeydown = (e) => { if (e.key === 'Enter') submit(); };
-    cancelBtn.onclick = closeDialog;
-    overlay.onclick = (e) => { if (e.target === overlay) closeDialog(); };
+
+    // A caught imposter has no way to open this again, so it stays until they answer.
+    if (!opts.duration) {
+      const cancelBtn = UI.el('button', 'btn btn-ghost', 'Cancel');
+      cancelBtn.onclick = closeDialog;
+      inner.appendChild(cancelBtn);
+      overlay.onclick = (e) => { if (e.target === overlay) closeDialog(); };
+      overlay.onkeydown = (e) => { if (e.key === 'Escape') closeDialog(); };
+    }
 
     if (opts.duration) {
       const fillEl = timerWrap.querySelector('.guess-timer-fill');
@@ -1165,11 +1173,14 @@
 
     // Lobby
     $('#btn-copy').onclick = () => {
-      if (state.roomCode) {
-        navigator.clipboard.writeText(state.roomCode)
-          .then(() => UI.toast('Room code copied!', 'success'))
-          .catch(() => UI.toast(state.roomCode, 'info'));
-      }
+      if (!state.roomCode) return;
+      // There is no clipboard on plain http, for example when playing over a local network.
+      const copied = navigator.clipboard
+        ? navigator.clipboard.writeText(state.roomCode)
+        : Promise.reject();
+      copied
+        .then(() => UI.toast('Room code copied!', 'success'))
+        .catch(() => UI.toast(state.roomCode, 'info'));
     };
 
     $('#btn-reveal-code').onclick = () => {
@@ -1251,15 +1262,12 @@
     };
     $('#btn-done').onclick = () => state.socket.emit('done-drawing');
 
-    $('#pick-color').oninput = (e) => {
-      DrawCanvas.setColor(e.target.value);
-      document.querySelectorAll('.color-swatch').forEach((s) => s.classList.remove('active'));
-    };
+    $('#pick-color').oninput = (e) => DrawCanvas.setColor(e.target.value);
 
-    document.querySelectorAll('.btn-size').forEach((btn) => {
+    const sizeButtons = document.querySelectorAll('.btn-size');
+    sizeButtons.forEach((btn) => {
       btn.onclick = () => {
-        document.querySelectorAll('.btn-size').forEach((b) => b.classList.remove('active'));
-        btn.classList.add('active');
+        UI.press(sizeButtons, btn);
         DrawCanvas.setSize(Number(btn.dataset.size));
       };
     });
@@ -1270,17 +1278,17 @@
     DrawCanvas.onDrawEnd((data) => state.socket.emit('draw-end', data));
 
     // Mute
-    $('#btn-mute').onclick = () => {
-      AudioEngine.init();
+    const toggleMute = () => {
       const muted = AudioEngine.toggleMute();
       $('#btn-mute').textContent = muted ? '🔇' : '🔊';
+      $('#btn-mute').setAttribute('aria-pressed', String(muted));
       browserStore.set(MUTED_KEY, muted);
     };
-
-    if (browserStore.get(MUTED_KEY) === 'true') {
-      AudioEngine.toggleMute();
-      $('#btn-mute').textContent = '🔇';
-    }
+    $('#btn-mute').onclick = () => {
+      AudioEngine.init();
+      toggleMute();
+    };
+    if (browserStore.get(MUTED_KEY) === 'true') toggleMute();
 
     document.addEventListener('keydown', (e) => {
       if (e.key === '/' && state.currentScreen === 'game') {
