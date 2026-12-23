@@ -18,6 +18,8 @@
     myRole: null,
     myWord: null,
     myWordLength: 0,
+    category: null,
+    isOut: false, // voted out: watching, not playing
     currentPhase: null,
     currentTurnId: null,
     votes: {},
@@ -153,6 +155,8 @@
       state.myRole = data.role;
       state.myWord = data.word;
       state.myWordLength = data.wordLength || 0;
+      state.category = data.category;
+      state.isOut = false;
     });
 
     state.socket.on('round-started', (data) => {
@@ -169,8 +173,7 @@
         case 'drawing':
           showScreen('game');
           hideAllBottomBars();
-          const eo = $('#ejected-overlay');
-          if (eo) eo.style.display = 'none';
+          showEjectedOverlay(state.isOut);
           if (!data.persistDrawings) {
             DrawCanvas.clearCanvas();
           }
@@ -217,7 +220,7 @@
             if (wb2) wb2.style.display = 'none';
           }
           const voteTools = $('#vote-tools');
-          if (voteTools) voteTools.style.display = '';
+          if (voteTools && !state.isOut) voteTools.style.display = '';
           const discOv2 = $('#disc-overlay');
           if (discOv2) discOv2.style.display = 'none';
           const drawTools2 = $('#draw-tools');
@@ -249,8 +252,6 @@
       if (drawTools) drawTools.style.display = 'none';
     });
 
-    state.socket.on('stroke', (data) => DrawCanvas.addRemoteStroke(data));
-
     state.socket.on('turn-strokes', (data) => DrawCanvas.revealTurnStrokes(data));
 
     state.socket.on('draw-start', (data) => DrawCanvas.handleDrawStart(data));
@@ -258,11 +259,7 @@
     state.socket.on('draw-end', (data) => DrawCanvas.handleDrawEnd(data));
     state.socket.on('stroke-undone', (data) => DrawCanvas.handleStrokeUndone(data));
 
-    state.socket.on('canvas-strokes', (strokes) => {
-      if (strokes && Array.isArray(strokes)) {
-        strokes.forEach((s) => DrawCanvas.addRemoteStroke(s));
-      }
-    });
+    state.socket.on('canvas-strokes', (strokes) => DrawCanvas.setStrokes(strokes));
 
     state.socket.on('chat-message', (data) => {
       AudioEngine.playMessage();
@@ -288,10 +285,10 @@
     });
 
     state.socket.on('ejected', (data) => {
-      const overlay = $('#ejected-overlay');
       const msg = $('#ejected-msg');
-      if (overlay) overlay.style.display = '';
       if (msg) msg.textContent = data.reason || 'You were voted out.';
+      state.isOut = true;
+      showEjectedOverlay(true);
       DrawCanvas.disableDrawing();
       hideAllBottomBars();
     });
@@ -320,8 +317,8 @@
       state.currentTurnId = null;
       state.votes = {};
       state.selectedVote = null;
-      const eo = $('#ejected-overlay');
-      if (eo) eo.style.display = 'none';
+      state.isOut = false;
+      showEjectedOverlay(false);
       if (playAgainTimerInterval) { clearInterval(playAgainTimerInterval); playAgainTimerInterval = null; }
       if (state.announceTimer) { clearTimeout(state.announceTimer); state.announceTimer = null; }
       DrawCanvas.clearCanvas();
@@ -368,8 +365,10 @@
     });
 
     state.socket.on('play-again-updated', (data) => {
-      updatePlayAgainStatus(data.playAgainPlayers || [], data.timerDeadline);
-      startPlayAgainTimer(data.playAgainPlayers || [], data.timerDeadline);
+      // A duration, not a clock time: the server's clock may not match ours.
+      const deadline = data.timeLeftMs != null ? Date.now() + data.timeLeftMs : null;
+      updatePlayAgainStatus(data.playAgainPlayers || [], deadline);
+      startPlayAgainTimer(data.playAgainPlayers || [], deadline);
     });
 
     state.socket.on('player-disconnected', (data) => {
@@ -434,7 +433,7 @@
     const btn = $('#btn-start');
     if (!btn) return;
     const imposterCount = (state.settings && state.settings.imposterCount) || 1;
-    const minPlayers = imposterCount + 2;
+    const minPlayers = imposterCount > 1 ? 6 : 3;
     const nonHostPlayers = state.players.filter((p) => !p.isHost && p.isConnected !== false);
     const readyCount = nonHostPlayers.filter((p) => p.ready).length;
     const allReady = nonHostPlayers.length > 0 && readyCount === nonHostPlayers.length;
@@ -478,7 +477,12 @@
     const title = $('#reveal-title');
     const word = $('#reveal-word');
 
-    if (state.myRole === 'imposter') {
+    if (state.isOut) {
+      icon.textContent = '👀';
+      title.textContent = 'You are watching';
+      title.className = 'reveal-title';
+      word.textContent = 'You were voted out, but you can see how it ends.';
+    } else if (state.myRole === 'imposter') {
       icon.textContent = '🎭';
       title.textContent = 'You are the Imposter!';
       title.className = 'reveal-title imposter';
@@ -491,8 +495,8 @@
     }
 
     const catEl = $('#reveal-category');
-    if (catEl && data.category && data.category !== 'all') {
-      catEl.textContent = 'Category: ' + data.category;
+    if (catEl && state.category && state.category !== 'all') {
+      catEl.textContent = 'Category: ' + state.category;
       catEl.style.display = '';
     } else if (catEl) {
       catEl.style.display = 'none';
@@ -552,6 +556,11 @@
   }
 
   // ── Voting (inline in game screen) ───────────────────────
+  function showEjectedOverlay(visible) {
+    const overlay = $('#ejected-overlay');
+    if (overlay) overlay.style.display = visible ? '' : 'none';
+  }
+
   function hideAllBottomBars() {
     const drawTools = $('#draw-tools');
     if (drawTools) drawTools.style.display = 'none';
@@ -637,7 +646,7 @@
   function updateInlineVoteCount() {
     const el = $('#vote-count-inline');
     if (!el) return;
-    const total = state.players.filter((p) => p.isConnected === true).length;
+    const total = state.players.filter((p) => !p.isEjected && !p.hasLeft).length;
     const voted = Object.keys(state.votes).length;
     el.textContent = voted + ' / ' + total + ' voted';
   }
@@ -775,13 +784,17 @@
     const survived = data.result === 'survived';
     const artistsWin = data.result === 'caught' || data.result === 'imposter-disconnected';
     const wrongVote = data.result === 'wrong-vote';
+    const hadGuess = state.settings.mode === 'classic';
     if (survived) {
       title.textContent = 'No One Ejected';
       title.className = 'res-title neutral';
     } else if (wrongVote) {
       title.textContent = 'Wrong Person Voted Out!';
       title.className = 'res-title lose';
-    } else if (data.result === 'caught' && data.wordGuessed === false) {
+    } else if (data.result === 'artists-left') {
+      title.textContent = 'Not Enough Artists Left!';
+      title.className = 'res-title lose';
+    } else if (data.result === 'caught' && hadGuess) {
       title.textContent = 'Imposter Failed to Guess!';
       title.className = 'res-title win';
     } else if (data.result === 'word-guessed') {
@@ -818,24 +831,16 @@
       const p = state.players.find((pl) => pl.id === id);
       return p ? p.name : id;
     });
+    // Until the game is over the server keeps these to itself.
     const resImposter = $('#res-imposter');
-    if (data.gameOver) {
-      if (resImposter) {
-        const strong = resImposter.querySelector('strong');
-        if (strong) strong.textContent = imposterNames.join(', ');
-      }
-    } else {
-      if (resImposter) resImposter.style.display = 'none';
-    }
+    resImposter.style.display = data.gameOver ? '' : 'none';
+    resImposter.querySelector('strong').textContent = imposterNames.join(', ');
+
     const resWord = $('#res-word');
-    if (data.gameOver) {
-      if (resWord) {
-        const strong = resWord.querySelector('strong');
-        if (strong) strong.textContent = data.word || '???';
-      }
-    } else {
-      if (resWord) resWord.style.display = 'none';
-    }
+    resWord.style.display = data.gameOver ? '' : 'none';
+    resWord.querySelector('strong').textContent = data.word || '';
+
+    $('#res-details').style.display = data.gameOver || data.snipeMissed ? '' : 'none';
 
     if (data.gameOver && data.imposterWord && state.settings.mode === 'blind') {
       const resBlind = $('#res-blind');
@@ -865,12 +870,12 @@
         const voter = state.players.find((p) => p.id === voterId);
         const target = state.players.find((p) => p.id === targetId);
         const row = UI.el('div', 'res-vote-row');
-        const voterSpan = UI.el('span', 'voter', voter ? voter.name : voterId);
+        const voterSpan = UI.el('span', 'voter', UI.escapeHtml(voter ? voter.name : voterId));
         let targetSpan;
         if (targetId === '__skip__') {
           targetSpan = UI.el('span', 'target skip', 'Skipped');
         } else {
-          targetSpan = UI.el('span', 'target', target ? target.name : targetId);
+          targetSpan = UI.el('span', 'target', UI.escapeHtml(target ? target.name : targetId));
         }
         row.appendChild(voterSpan);
         row.appendChild(targetSpan);
@@ -889,7 +894,7 @@
         const name = p ? p.name : id;
         const change = data.roundScores[id];
         const row = UI.el('div', 'res-score-row');
-        row.appendChild(UI.el('span', 'rs-name', name));
+        row.appendChild(UI.el('span', 'rs-name', UI.escapeHtml(name)));
         row.appendChild(UI.el('span', 'rs-change ' + (change >= 0 ? 'pos' : 'neg'),
           (change >= 0 ? '+' : '') + change));
         scoreContainer.appendChild(row);
@@ -953,6 +958,9 @@
       case 'wrong-vote':
         reason = 'An artist was voted out!';
         break;
+      case 'artists-left':
+        reason = 'Too many artists left the game!';
+        break;
       case 'imposter-disconnected':
         reason = 'The imposter disconnected!';
         break;
@@ -1003,34 +1011,28 @@
 
   let playAgainTimerInterval = null;
 
-  function updatePlayAgainStatus(playAgainPlayers, timerDeadline) {
+  // Returns the seconds left before everyone who is in goes back to the lobby.
+  function updatePlayAgainStatus(playAgainPlayers, deadline) {
+    const remaining = deadline ? Math.max(0, Math.ceil((deadline - Date.now()) / 1000)) : 0;
     const statusEl = $('#play-again-status');
-    if (!statusEl) return;
+    if (!statusEl) return remaining;
     const clicked = playAgainPlayers.length;
     const iClicked = playAgainPlayers.includes(state.myId);
     let text = clicked + ' / ' + state.players.length + ' ready' + (iClicked ? ' (you)' : '');
-    if (timerDeadline) {
-      const remaining = Math.max(0, Math.ceil((timerDeadline - Date.now()) / 1000));
+    if (deadline) {
       if (remaining > 0) text += ' — auto-start in ' + remaining + 's';
       else text += ' — starting...';
     }
     statusEl.textContent = text;
+    return remaining;
   }
 
-  function startPlayAgainTimer(playAgainPlayers, timerDeadline) {
+  function startPlayAgainTimer(playAgainPlayers, deadline) {
     if (playAgainTimerInterval) clearInterval(playAgainTimerInterval);
-    if (!timerDeadline) return;
+    playAgainTimerInterval = null;
+    if (!deadline) return;
     playAgainTimerInterval = setInterval(() => {
-      const remaining = Math.max(0, Math.ceil((timerDeadline - Date.now()) / 1000));
-      const statusEl = $('#play-again-status');
-      if (statusEl) {
-        const clicked = (playAgainPlayers || []).length;
-        const iClicked = playAgainPlayers && playAgainPlayers.includes(state.myId);
-        let text = clicked + ' / ' + state.players.length + ' ready' + (iClicked ? ' (you)' : '');
-        if (remaining > 0) text += ' — auto-start in ' + remaining + 's';
-        else text += ' — starting...';
-        statusEl.textContent = text;
-      }
+      const remaining = updatePlayAgainStatus(playAgainPlayers, deadline);
       if (remaining <= 0 && playAgainTimerInterval) {
         clearInterval(playAgainTimerInterval);
         playAgainTimerInterval = null;
@@ -1082,6 +1084,9 @@
     state.myRole = null;
     state.myWord = null;
     state.myWordLength = 0;
+    state.category = null;
+    state.isOut = false;
+    showEjectedOverlay(false);
     state.currentPhase = null;
     state.currentTurnId = null;
     state.votes = {};
@@ -1171,20 +1176,22 @@
     $('#chat-in-lobby').onkeydown = (e) => { if (e.key === 'Enter') chatLobby(); };
 
     // Chat (game)
-    const chatGameFn = () => {
-      const input = $('#chat-in-game');
+    const sendGameChat = (input) => {
       const msg = input.value.trim();
-      if (msg) { state.socket.emit('chat-message', { message: msg }); input.value = ''; }
+      if (!msg) return;
+      if (state.isOut) {
+        UI.toast('You were voted out, so you can only watch', 'info');
+        return;
+      }
+      state.socket.emit('chat-message', { message: msg });
+      input.value = '';
     };
+    const chatGameFn = () => sendGameChat($('#chat-in-game'));
     $('#btn-chat-game').onclick = chatGameFn;
     $('#chat-in-game').onkeydown = (e) => { if (e.key === 'Enter') chatGameFn(); };
 
     // Mobile chat (game)
-    const chatGameMobile = () => {
-      const input = $('#chat-in-game-mobile');
-      const msg = input.value.trim();
-      if (msg) { state.socket.emit('chat-message', { message: msg }); input.value = ''; }
-    };
+    const chatGameMobile = () => sendGameChat($('#chat-in-game-mobile'));
     $('#btn-chat-game-mobile').onclick = chatGameMobile;
     $('#chat-in-game-mobile').onkeydown = (e) => { if (e.key === 'Enter') chatGameMobile(); };
 

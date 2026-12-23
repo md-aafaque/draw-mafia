@@ -791,15 +791,14 @@ body {
 /* ── Ejected Overlay ──────────────────────────────────────── */
 .ejected-overlay {
   position: absolute;
-  top: 0;
+  bottom: 0; /* the turn banner is at the top */
   left: 0;
   right: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(255,64,96,0.15);
-  border-bottom: 1px solid var(--danger);
-  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+  background: rgba(24,10,18,0.88);
+  border-top: 1px solid var(--danger);
   z-index: 20;
   pointer-events: none;
   padding: 8px 16px;

@@ -21,6 +21,9 @@ const LIMITS = {
   CHAT_HISTORY_MAX: 200,
 };
 
+// ─── Players needed to start, by number of imposters ────────
+const MIN_PLAYERS = { 1: 3, 2: 6 };
+
 // ─── Rate Limiting ──────────────────────────────────────────
 const RATE_LIMIT = {
   CHAT_WINDOW_MS: 1000,
@@ -56,6 +59,7 @@ const PLAYER_COLORS = [
 module.exports = {
   TIMING,
   LIMITS,
+  MIN_PLAYERS,
   RATE_LIMIT,
   SETTINGS_RANGES,
   VALID_MODES,
