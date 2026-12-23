@@ -52,7 +52,8 @@ const UI = (() => {
         tags.appendChild(el('span', 'player-tag tag-host', 'Host'));
       }
       if (isGone) {
-        tags.appendChild(el('span', 'player-tag tag-disconnected', 'DC'));
+        const label = p.hasLeft ? 'Left' : 'Away';
+        tags.appendChild(el('span', 'player-tag tag-disconnected', label));
       } else if (p.isEjected) {
         tags.appendChild(el('span', 'player-tag tag-disconnected', 'Out'));
       }
@@ -64,7 +65,7 @@ const UI = (() => {
       item.appendChild(name);
       item.appendChild(tags);
 
-      if (isHost && p.id !== myId && p.isConnected !== false && onKick) {
+      if (isHost && p.id !== myId && onKick) {
         const kickBtn = el('button', 'btn-kick', 'Kick');
         kickBtn.onclick = (e) => { e.stopPropagation(); onKick(p.id); };
         item.appendChild(kickBtn);

@@ -2,6 +2,8 @@ const WordBank = require('./WordBank');
 const RoomManager = require('./RoomManager');
 const { TIMING, LIMITS, MIN_PLAYERS } = require('./constants');
 
+const EJECTED_REASON = 'You were voted out by the other players.';
+
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
 function shuffleArray(arr) {
@@ -72,29 +74,111 @@ function isCorrectGuess(gs, guess) {
   return normalize(guess) === normalize(gs.word);
 }
 
-function clearGameTimer(gameState) {
-  if (gameState && gameState.timer) {
-    clearTimeout(gameState.timer);
-    gameState.timer = null;
-  }
+// A game has one timer: the end of the current turn or phase.
+function startTimer(gs, ms, onEnd) {
+  clearTimeout(gs.timer);
+  gs.endsAt = Date.now() + ms;
+  gs.timer = setTimeout(onEnd, ms);
 }
 
-function sanitizeMessage(msg) {
-  if (typeof msg !== 'string') return '';
-  return msg.replace(/<[^>]*>/g, '').replace(/[<>]/g, '').trim().slice(0, 200);
+function postChat(io, room, message) {
+  const entry = { ...message, timestamp: Date.now() };
+  room.chat.push(entry);
+  if (room.chat.length > LIMITS.CHAT_HISTORY_MAX) room.chat.shift();
+  io.to(room.code).emit('chat-message', entry);
 }
 
-function emitSystemMessage(io, roomCode, message) {
-  io.to(roomCode).emit('chat-message', {
-    system: true,
-    message,
-    timestamp: Date.now(),
-  });
+function emitSystemMessage(io, room, message) {
+  postChat(io, room, { system: true, message });
+}
+
+function toOthers(io, room, playerId) {
+  return io.to(room.code).except(room.players.get(playerId).socketId);
 }
 
 function playerName(room, playerId) {
   const p = room.players.get(playerId);
   return (p && p.name) || playerId;
+}
+
+// ─── Messages about the current phase ───────────────────────────────────────
+// Sent to everyone when a phase starts, and again to a player who reconnects.
+
+function roundInfo(gs) {
+  return { round: gs.round, totalRounds: gs.totalRounds, phase: 'role-reveal' };
+}
+
+function turnInfo(room) {
+  const gs = room.gameState;
+  return {
+    playerId: gs.turnOrder[gs.currentTurnIndex],
+    turnIndex: gs.currentTurnIndex,
+    pass: gs.currentPass,
+    drawTime: (room.settings && room.settings.drawTime) || 15,
+  };
+}
+
+function phaseInfo(room) {
+  const gs = room.gameState;
+  const settings = room.settings || {};
+  const info = { phase: gs.phase, round: gs.round, totalRounds: gs.totalRounds };
+
+  switch (gs.phase) {
+    case 'drawing':
+      info.drawingVisibility = getVisibility(room);
+      info.persistDrawings = !!settings.persistDrawings;
+      break;
+    case 'discussion':
+      info.duration = settings.discussionTime || 60;
+      break;
+    case 'voting':
+      info.duration = settings.votingTime || 30;
+      info.players = gs.candidates.map((id) => ({ id, name: playerName(room, id) }));
+      info.voted = Object.keys(gs.votes);
+      info.snipeUsed = gs.snipeUsed;
+      break;
+    case 'word-guess':
+      info.duration = TIMING.WORD_GUESS_DURATION / 1000;
+      info.imposterId = gs.caughtImposterId;
+      info.imposterName = playerName(room, gs.caughtImposterId);
+      break;
+  }
+  return info;
+}
+
+function playAgainInfo(gs) {
+  return {
+    playAgainPlayers: Array.from(gs.playAgain),
+    timeLeftMs: gs.playAgainDeadline ? Math.max(0, gs.playAgainDeadline - Date.now()) : null,
+  };
+}
+
+// ─── Strokes ────────────────────────────────────────────────────────────────
+
+// Returns false if the canvas is full, or the id is taken by another stroke. The
+// same stroke may come in twice: cut off when the turn ended, then in full.
+function saveStroke(gs, strokes, stroke) {
+  const all = gs.canvasStrokes.concat(gs.turnStrokes);
+
+  const existing = all.find((s) => s.id === stroke.id);
+  if (existing) {
+    if (existing.playerId !== stroke.playerId || existing.turn !== stroke.turn) return false;
+    existing.points = stroke.points;
+    return true;
+  }
+
+  const pointCount = all.reduce((sum, s) => sum + s.points.length, stroke.points.length);
+  if (all.length >= LIMITS.CANVAS_STROKES_MAX || pointCount > LIMITS.CANVAS_POINTS_MAX) return false;
+
+  strokes.push(stroke);
+  return true;
+}
+
+// The other players have already seen this stroke, but its finished version never
+// came. Keep what they saw.
+function keepLiveStroke(gs) {
+  if (gs.liveStroke) saveStroke(gs, gs.canvasStrokes, gs.liveStroke);
+  gs.liveStroke = null;
 }
 
 // ─── Score calculation ──────────────────────────────────────────────────────
@@ -190,6 +274,10 @@ const GameEngine = {
       };
     }
 
+    if (playerIds.some((id) => !room.players.get(id).isConnected)) {
+      return { error: 'Someone is still reconnecting. Wait for them, or kick them.' };
+    }
+
     const allReady = playerIds.every((id) => room.players.get(id).isHost || room.ready.has(id));
     if (!allReady) return { error: 'Not all players are ready' };
 
@@ -239,11 +327,13 @@ const GameEngine = {
       currentTurnIndex: 0,
       currentPass: 1,
       canvasStrokes: [],
-      turnStrokes: [],
+      turnStrokes: [], // hidden until the turn ends, in reveal mode
+      liveStroke: null, // being drawn right now, in live mode
       candidates: [],
       votes: {},
       scores,
       timer: null,
+      endsAt: 0,
     };
 
     GameEngine.startRound(io, room);
@@ -253,7 +343,6 @@ const GameEngine = {
 
   startRound(io, room) {
     const gs = room.gameState;
-    clearGameTimer(gs);
 
     gs.votes = {};
     gs.phase = 'role-reveal';
@@ -271,6 +360,7 @@ const GameEngine = {
 
     gs.turnOrder = shuffleArray(active);
     gs.turnStrokes = [];
+    gs.liveStroke = null;
     if (!(room.settings && room.settings.persistDrawings)) {
       gs.canvasStrokes = [];
     }
@@ -284,36 +374,21 @@ const GameEngine = {
       if (player.socketId) io.to(player.socketId).emit('role-assigned', roleFor(gs, playerId));
     });
 
-    io.to(room.code).emit('round-started', {
-      round: gs.round,
-      totalRounds: gs.totalRounds,
-      phase: 'role-reveal',
-    });
+    io.to(room.code).emit('round-started', roundInfo(gs));
 
-    emitSystemMessage(io, room.code, 'Round ' + gs.round + ' of ' + gs.totalRounds + ' begins!');
+    emitSystemMessage(io, room, 'Round ' + gs.round + ' of ' + gs.totalRounds + ' begins!');
 
-    gs.timer = setTimeout(() => {
-      if (gs.phase !== 'role-reveal') return;
-      GameEngine.startDrawingPhase(io, room);
-    }, TIMING.ROLE_REVEAL_DURATION);
+    startTimer(gs, TIMING.ROLE_REVEAL_DURATION, () => GameEngine.startDrawingPhase(io, room));
   },
 
   startDrawingPhase(io, room) {
     const gs = room.gameState;
-    clearGameTimer(gs);
 
     gs.phase = 'drawing';
+    const info = phaseInfo(room);
+    io.to(room.code).emit('phase-changed', info);
 
-    const drawingVisibility = getVisibility(room);
-    const persistDrawings = !!(room.settings && room.settings.persistDrawings);
-
-    io.to(room.code).emit('phase-changed', {
-      phase: 'drawing',
-      drawingVisibility,
-      persistDrawings,
-    });
-
-    if (persistDrawings && gs.canvasStrokes.length > 0) {
+    if (info.persistDrawings && gs.canvasStrokes.length > 0) {
       io.to(room.code).emit('canvas-strokes', gs.canvasStrokes);
     }
 
@@ -322,118 +397,74 @@ const GameEngine = {
 
   startTurn(io, room) {
     const gs = room.gameState;
-    clearGameTimer(gs);
+    const turn = turnInfo(room);
 
-    const currentPlayer = gs.turnOrder[gs.currentTurnIndex];
-
-    if (!isPlaying(room.players.get(currentPlayer))) {
+    if (!isPlaying(room.players.get(turn.playerId))) {
       GameEngine.advanceTurn(io, room);
       return;
     }
 
     gs.turnNumber++;
+    io.to(room.code).emit('turn-started', turn);
 
-    const drawTime = (room.settings && room.settings.drawTime) || 15;
-
-    io.to(room.code).emit('turn-started', {
-      playerId: currentPlayer,
-      turnIndex: gs.currentTurnIndex,
-      pass: gs.currentPass,
-      drawTime,
-    });
-
-    gs.timer = setTimeout(() => {
-      if (gs.phase !== 'drawing') return;
-      GameEngine.endTurn(io, room);
-    }, drawTime * 1000);
+    startTimer(gs, turn.drawTime * 1000, () => GameEngine.endTurn(io, room));
   },
 
-  handleDraw(io, room, playerId, strokeData) {
+  // The handlers below get payloads that have been through validate.js.
+
+  // In live mode the others follow a stroke as it is drawn.
+  handleDrawStart(io, room, playerId, start) {
+    const gs = room.gameState;
+    if (!gs || !isDrawer(gs, playerId) || getVisibility(room) === 'reveal') return;
+
+    keepLiveStroke(gs);
+    if (gs.canvasStrokes.some((s) => s.id === start.id)) return;
+
+    const { point, ...brush } = start;
+    gs.liveStroke = { ...brush, playerId, turn: gs.turnNumber, points: [point] };
+    toOthers(io, room, playerId).emit('draw-start', start);
+  },
+
+  handleDrawPoints(io, room, playerId, { id, points }) {
+    const gs = room.gameState;
+    if (!gs || !isDrawer(gs, playerId)) return;
+
+    const live = gs.liveStroke;
+    if (!live || live.id !== id) return;
+    if (live.points.length + points.length > LIMITS.STROKE_POINTS_MAX) return;
+
+    live.points.push(...points);
+    toOthers(io, room, playerId).emit('draw-points', { id, points });
+  },
+
+  handleDrawEnd(io, room, playerId, { id }) {
+    const gs = room.gameState;
+    if (!gs || !isDrawer(gs, playerId)) return;
+    if (!gs.liveStroke || gs.liveStroke.id !== id) return;
+
+    toOthers(io, room, playerId).emit('draw-end', { id });
+  },
+
+  // The finished stroke. This is the version the server keeps.
+  handleDraw(io, room, playerId, data) {
     const gs = room.gameState;
     if (!gs) return;
 
     const isCurrentTurn = isDrawer(gs, playerId);
     if (!isCurrentTurn && !isInGrace(gs, playerId)) return;
 
-    if (!strokeData || typeof strokeData !== 'object') return;
-    const VALID_TOOLS = new Set(['pen', 'eraser']);
-    if (!VALID_TOOLS.has(strokeData.tool)) return;
-    if (!Array.isArray(strokeData.points) || strokeData.points.length === 0 || strokeData.points.length > LIMITS.STROKE_POINTS_MAX) return;
-    if (typeof strokeData.color !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(strokeData.color)) return;
-    if (typeof strokeData.size !== 'number' || strokeData.size < 1 || strokeData.size > 100) return;
-    for (const pt of strokeData.points) {
-      if (!pt || typeof pt.x !== 'number' || typeof pt.y !== 'number') return;
-      if (pt.x < 0 || pt.x > 1 || pt.y < 0 || pt.y > 1) return;
+    const turn = isCurrentTurn ? gs.turnNumber : gs.drawGrace.turn;
+    const stroke = { ...data, playerId, turn };
+
+    if (isCurrentTurn) {
+      gs.liveStroke = null;
+      const isHidden = getVisibility(room) === 'reveal';
+      saveStroke(gs, isHidden ? gs.turnStrokes : gs.canvasStrokes, stroke);
+    } else if (saveStroke(gs, gs.canvasStrokes, stroke)) {
+      // The turn is already over, so everyone else has a cut-off version of this
+      // stroke, or none at all.
+      io.to(room.code).emit('turn-strokes', [stroke]);
     }
-
-    const stroke = {
-      id: strokeData.id,
-      playerId,
-      turn: isCurrentTurn ? gs.turnNumber : gs.drawGrace.turn,
-      tool: strokeData.tool,
-      color: strokeData.color,
-      size: strokeData.size,
-      points: strokeData.points,
-    };
-
-    if (isCurrentTurn && getVisibility(room) === 'reveal') {
-      if (gs.turnStrokes.length < LIMITS.TURN_STROKES_MAX) gs.turnStrokes.push(stroke);
-      return;
-    }
-
-    if (gs.canvasStrokes.length >= LIMITS.CANVAS_STROKES_MAX) return;
-    gs.canvasStrokes.push(stroke);
-
-    // The turn is already over, so everyone else has a cut-off version of this
-    // stroke, or none at all.
-    if (!isCurrentTurn) io.to(room.code).emit('turn-strokes', [stroke]);
-  },
-
-  handleDrawStart(io, room, playerId, data) {
-    const gs = room.gameState;
-    if (!gs) return;
-
-    if (!isDrawer(gs, playerId)) return;
-
-    if (!data || typeof data !== 'object') return;
-    if (!data.id || typeof data.id !== 'string') return;
-    if (!data.point || typeof data.point.x !== 'number' || typeof data.point.y !== 'number') return;
-    if (data.point.x < 0 || data.point.x > 1 || data.point.y < 0 || data.point.y > 1) return;
-    const VALID_TOOLS = new Set(['pen', 'eraser']);
-    if (!VALID_TOOLS.has(data.tool)) return;
-    if (typeof data.color !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(data.color)) return;
-    if (typeof data.size !== 'number' || data.size < 1 || data.size > 100) return;
-
-    io.to(room.code).emit('draw-start', data);
-  },
-
-  handleDrawPoints(io, room, playerId, data) {
-    const gs = room.gameState;
-    if (!gs) return;
-
-    if (!isDrawer(gs, playerId) && !isInGrace(gs, playerId)) return;
-
-    if (!data || typeof data !== 'object') return;
-    if (!data.id || typeof data.id !== 'string') return;
-    if (!Array.isArray(data.points) || data.points.length === 0 || data.points.length > LIMITS.DRAW_POINTS_MAX) return;
-    for (const pt of data.points) {
-      if (!pt || typeof pt.x !== 'number' || typeof pt.y !== 'number') return;
-      if (pt.x < 0 || pt.x > 1 || pt.y < 0 || pt.y > 1) return;
-    }
-
-    io.to(room.code).emit('draw-points', data);
-  },
-
-  handleDrawEnd(io, room, playerId, data) {
-    const gs = room.gameState;
-    if (!gs) return;
-
-    if (!isDrawer(gs, playerId) && !isInGrace(gs, playerId)) return;
-
-    if (!data || typeof data !== 'object') return;
-    if (!data.id || typeof data.id !== 'string') return;
-
-    io.to(room.code).emit('draw-end', data);
   },
 
   handleUndoStroke(io, room, playerId) {
@@ -460,13 +491,11 @@ const GameEngine = {
 
   endTurn(io, room) {
     const gs = room.gameState;
-    clearGameTimer(gs);
 
-    if (getVisibility(room) === 'reveal' && gs.turnStrokes.length > 0) {
+    keepLiveStroke(gs);
+    if (gs.turnStrokes.length > 0) {
       io.to(room.code).emit('turn-strokes', gs.turnStrokes);
-      for (let i = 0; i < gs.turnStrokes.length; i++) {
-        gs.canvasStrokes.push(gs.turnStrokes[i]);
-      }
+      gs.canvasStrokes.push(...gs.turnStrokes);
       gs.turnStrokes = [];
     }
 
@@ -504,70 +533,35 @@ const GameEngine = {
 
   startDiscussionPhase(io, room) {
     const gs = room.gameState;
-    clearGameTimer(gs);
-
-    const discussionTime =
-      (room.settings && room.settings.discussionTime) || 60;
-
-    if (discussionTime <= 0) {
-      GameEngine.startVotingPhase(io, room);
-      return;
-    }
 
     gs.phase = 'discussion';
+    const info = phaseInfo(room);
+    io.to(room.code).emit('phase-changed', info);
 
-    io.to(room.code).emit('phase-changed', {
-      phase: 'discussion',
-      duration: discussionTime,
-    });
-
-    gs.timer = setTimeout(() => {
-      if (gs.phase !== 'discussion') return;
-      GameEngine.startVotingPhase(io, room);
-    }, discussionTime * 1000);
+    startTimer(gs, info.duration * 1000, () => GameEngine.startVotingPhase(io, room));
   },
 
   handleChat(io, room, playerId, message) {
-    const gs = room.gameState;
-    if (gs && (gs.phase === 'role-reveal' || gs.phase === 'results' || gs.phase === 'game-over' || gs.phase === 'word-guess')) return;
-
-    const sanitized = sanitizeMessage(message);
-    if (!sanitized) return;
-
     const player = room.players.get(playerId);
-    if (!isPlaying(player)) return;
 
-    io.to(room.code).emit('chat-message', {
-      playerId,
-      playerName: player.name || playerId,
-      message: sanitized,
-      timestamp: Date.now(),
-    });
+    if (room.state === 'playing') {
+      const isOpen = ['drawing', 'discussion', 'voting'].includes(room.gameState.phase);
+      if (!isOpen || !isPlaying(player)) return;
+    }
+
+    postChat(io, room, { playerId, playerName: player.name, message });
   },
 
   startVotingPhase(io, room) {
     const gs = room.gameState;
-    clearGameTimer(gs);
 
     gs.phase = 'voting';
     gs.votes = {};
-
-    const votingTime = (room.settings && room.settings.votingTime) || 30;
     gs.candidates = getActivePlayers(room);
+    const info = phaseInfo(room);
+    io.to(room.code).emit('phase-changed', info);
 
-    io.to(room.code).emit('phase-changed', {
-      phase: 'voting',
-      duration: votingTime,
-      players: gs.candidates.map((id) => {
-        const p = room.players.get(id);
-        return { id, name: (p && p.name) || id };
-      }),
-    });
-
-    gs.timer = setTimeout(() => {
-      if (gs.phase !== 'voting') return;
-      GameEngine.resolveVote(io, room);
-    }, votingTime * 1000);
+    startTimer(gs, info.duration * 1000, () => GameEngine.resolveVote(io, room));
   },
 
   handleVote(io, room, playerId, targetId) {
@@ -577,7 +571,7 @@ const GameEngine = {
     if (gs.votes[playerId] !== undefined) return;
     if (playerId === targetId) return;
 
-    if (targetId === 'skip' || targetId === null || targetId === undefined) {
+    if (targetId === 'skip') {
       gs.votes[playerId] = '__skip__';
     } else {
       if (!gs.candidates.includes(targetId)) return;
@@ -598,7 +592,6 @@ const GameEngine = {
   resolveVote(io, room) {
     const gs = room.gameState;
     if (!gs || gs.phase === 'results') return;
-    clearGameTimer(gs);
 
     const tally = {};
     Object.values(gs.votes).forEach((targetId) => {
@@ -634,12 +627,12 @@ const GameEngine = {
     if (accusedId) {
       const accusedName = playerName(room, accusedId);
       if (wasImposter) {
-        emitSystemMessage(io, room.code, accusedName + ' was the imposter! They have been caught.');
+        emitSystemMessage(io, room, accusedName + ' was the imposter! They have been caught.');
       } else {
-        emitSystemMessage(io, room.code, accusedName + ' was voted out — they were an artist!');
+        emitSystemMessage(io, room, accusedName + ' was voted out — they were an artist!');
       }
     } else {
-      emitSystemMessage(io, room.code, 'No one was voted out this round.');
+      emitSystemMessage(io, room, 'No one was voted out this round.');
     }
 
     if (accusedId && wasImposter) {
@@ -655,9 +648,7 @@ const GameEngine = {
       const p = room.players.get(accusedId);
       if (p) {
         p.isEjected = true;
-        io.to(p.socketId).emit('ejected', {
-          reason: 'You were voted out by the other players.',
-        });
+        io.to(p.socketId).emit('ejected', { reason: EJECTED_REASON });
         io.to(room.code).emit('room-updated', {
           room: RoomManager.getSanitizedRoom(room.code),
         });
@@ -676,35 +667,23 @@ const GameEngine = {
 
   startWordGuess(io, room, imposterId) {
     const gs = room.gameState;
-    clearGameTimer(gs);
 
     gs.phase = 'word-guess';
     gs.caughtImposterId = imposterId;
+    io.to(room.code).emit('phase-changed', phaseInfo(room));
 
-    const imposter = room.players.get(imposterId);
-
-    io.to(room.code).emit('phase-changed', {
-      phase: 'word-guess',
-      imposterId,
-      imposterName: (imposter && imposter.name) || imposterId,
-      duration: TIMING.WORD_GUESS_DURATION / 1000,
-    });
-
-    gs.timer = setTimeout(() => {
-      if (gs.phase !== 'word-guess') return;
+    startTimer(gs, TIMING.WORD_GUESS_DURATION, () => {
       GameEngine.endRound(io, room, {
         result: 'caught',
         caughtImposters: [imposterId],
       });
-    }, TIMING.WORD_GUESS_DURATION);
+    });
   },
 
   handleWordGuess(io, room, playerId, guess) {
     const gs = room.gameState;
     if (!gs || gs.phase !== 'word-guess') return;
     if (playerId !== gs.caughtImposterId) return;
-
-    clearGameTimer(gs);
 
     if (isCorrectGuess(gs, guess)) {
       GameEngine.endRound(io, room, {
@@ -729,7 +708,6 @@ const GameEngine = {
     gs.snipeUsed = true;
 
     if (isCorrectGuess(gs, guess)) {
-      clearGameTimer(gs);
       io.to(room.code).emit('snipe-result', {
         correct: true,
       });
@@ -771,7 +749,6 @@ const GameEngine = {
   endRound(io, room, result) {
     const gs = room.gameState;
     if (!gs || gs.phase === 'results') return;
-    clearGameTimer(gs);
 
     gs.phase = 'results';
 
@@ -801,7 +778,7 @@ const GameEngine = {
       'artists-left': 'Too many artists left the game!',
       'imposter-disconnected': 'The imposter disconnected!',
     }[result.result] || 'Round over!';
-    emitSystemMessage(io, room.code, resultLabel);
+    emitSystemMessage(io, room, resultLabel);
 
     const summary = {
       result: result.result,
@@ -828,19 +805,13 @@ const GameEngine = {
       });
     }
 
+    gs.summary = summary;
     io.to(room.code).emit('round-results', summary);
 
-    if (gameOver) {
-      gs.timer = setTimeout(() => {
-        if (gs.phase !== 'results') return;
-        GameEngine.endGame(io, room);
-      }, TIMING.ROUND_TRANSITION);
-    } else {
-      gs.timer = setTimeout(() => {
-        if (gs.phase !== 'results') return;
-        GameEngine.startRound(io, room);
-      }, TIMING.ROUND_TRANSITION);
-    }
+    startTimer(gs, TIMING.ROUND_TRANSITION, () => {
+      if (gameOver) GameEngine.endGame(io, room);
+      else GameEngine.startRound(io, room);
+    });
   },
 
   saveScores(room) {
@@ -859,7 +830,6 @@ const GameEngine = {
 
   endGame(io, room) {
     const gs = room.gameState;
-    clearGameTimer(gs);
 
     room.state = 'lobby';
     room.currentRound = 0;
@@ -881,6 +851,7 @@ const GameEngine = {
 
     room.gameState = {
       phase: 'game-over',
+      summary: { finalScores, leaderboard },
       playAgain: new Set(),
       playAgainTimer: null,
       playAgainDeadline: null,
@@ -892,7 +863,7 @@ const GameEngine = {
       p.isEjected = false;
     });
 
-    io.to(room.code).emit('game-over', { finalScores, leaderboard });
+    io.to(room.code).emit('game-over', room.gameState.summary);
     io.to(room.code).emit('room-updated', { room: RoomManager.getSanitizedRoom(room.code) });
   },
 
@@ -916,10 +887,7 @@ const GameEngine = {
   updatePlayAgain(io, room) {
     const gs = room.gameState;
 
-    io.to(room.code).emit('play-again-updated', {
-      playAgainPlayers: Array.from(gs.playAgain),
-      timeLeftMs: gs.playAgainDeadline ? Math.max(0, gs.playAgainDeadline - Date.now()) : null,
-    });
+    io.to(room.code).emit('play-again-updated', playAgainInfo(gs));
 
     const allIn = Array.from(room.players.keys()).every((id) => gs.playAgain.has(id));
     if (allIn) GameEngine.finishPlayAgain(io, room);
@@ -994,6 +962,9 @@ const GameEngine = {
 
     switch (gs.phase) {
       case 'game-over':
+        GameEngine.handleGameOverLeave(io, room, playerId);
+        return;
+
       case 'results':
         // The next round checks whether the game can still go on.
         return;
@@ -1012,6 +983,50 @@ const GameEngine = {
         if (GameEngine.endIfUnplayable(io, room, playerId)) return;
         if (isDrawer(gs, playerId)) GameEngine.endTurn(io, room);
         else if (gs.phase === 'voting') GameEngine.resolveIfAllVoted(io, room);
+    }
+  },
+
+  // Bring one player up to date after a refresh or a dropped connection, with the
+  // same messages they would have had for the current phase.
+  resume(io, room, playerId) {
+    const gs = room.gameState;
+    if (!gs) return;
+
+    const player = room.players.get(playerId);
+    const send = (event, data) => io.to(player.socketId).emit(event, data);
+
+    if (gs.phase === 'game-over') {
+      send('game-over', gs.summary);
+      send('play-again-updated', playAgainInfo(gs));
+      return;
+    }
+
+    const timeLeft = Math.max(0, gs.endsAt - Date.now()) / 1000;
+
+    send('role-assigned', roleFor(gs, playerId));
+    if (player.isEjected) send('ejected', { reason: EJECTED_REASON });
+
+    if (gs.phase === 'role-reveal') {
+      send('round-started', roundInfo(gs));
+      return;
+    }
+    if (gs.phase === 'results') {
+      send('round-results', { ...gs.summary, transitionDelay: timeLeft });
+      return;
+    }
+
+    send('phase-changed', { ...phaseInfo(room), timeLeft });
+    // In reveal mode only the drawer may see this turn's strokes.
+    const hidden = isDrawer(gs, playerId) ? gs.turnStrokes : [];
+    send('canvas-strokes', gs.canvasStrokes.concat(hidden));
+
+    if (gs.phase === 'drawing') {
+      send('turn-started', { ...turnInfo(room), timeLeft });
+      if (gs.liveStroke && !isDrawer(gs, playerId)) {
+        const { id, tool, color, size, points } = gs.liveStroke;
+        send('draw-start', { id, tool, color, size, point: points[0] });
+        if (points.length > 1) send('draw-points', { id, points: points.slice(1) });
+      }
     }
   },
 };

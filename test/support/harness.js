@@ -74,10 +74,19 @@ function startGame(playerCount, settings = {}) {
 
     // What the socket layer does when a player is gone for good.
     leave(id) {
-      const player = room.players.get(id);
-      player.isConnected = false;
-      player.hasLeft = true;
+      RoomManager.leaveRoom(room.code, id);
       GameEngine.handlePlayerLeft(io, room, id);
+    },
+
+    // What one player is sent when they come back.
+    resume(id) {
+      io.clear();
+      GameEngine.resume(io, room, id);
+      const { socketId } = room.players.get(id);
+      return Object.fromEntries(io.sent.map((m) => {
+        if (m.to !== socketId) throw new Error(m.event + ' was sent to ' + m.to);
+        return [m.event, m.data];
+      }));
     },
   };
   return game;

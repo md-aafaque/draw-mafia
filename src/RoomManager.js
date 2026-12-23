@@ -1,12 +1,4 @@
-const {
-  LIMITS,
-  MIN_PLAYERS,
-  SETTINGS_RANGES,
-  VALID_MODES,
-  VALID_VISIBILITY,
-  VALID_CATEGORIES,
-  TIMING,
-} = require('./constants');
+const { LIMITS, MIN_PLAYERS, TIMING } = require('./constants');
 const crypto = require('crypto');
 
 const rooms = new Map();
@@ -55,16 +47,17 @@ function createPlayer(id, name, socketId, reconnectToken, isHost) {
     hasLeft: false, // left the current game before it ended
     score: getPersistentScore(name),
     reconnectToken,
+    holdTimer: null, // runs while their seat is held after a dropped connection
   };
 }
 
 // Hand the host role to someone who is actually there, if anyone is.
 function transferHost(room) {
-  const players = Array.from(room.players.values());
+  const players = Array.from(room.players.values()).filter((p) => !p.hasLeft);
   const next = players.find((p) => p.isConnected) || players[0];
   if (!next) return null;
 
-  players.forEach((p) => {
+  room.players.forEach((p) => {
     p.isHost = p === next;
   });
   room.host = next.id;
@@ -85,6 +78,8 @@ function createRoom(socketId, playerName) {
     currentRound: 0,
     gameState: null,
     ready: new Set(),
+    chat: [], // recent messages, for players who reconnect
+    lastActive: Date.now(),
   };
 
   room.players.set(playerId, createPlayer(playerId, playerName, socketId, reconnectToken, true));
@@ -120,88 +115,63 @@ function joinRoom(roomCode, socketId, playerName) {
   return { playerId, reconnectToken, player };
 }
 
-function reconnectPlayer(socketId, reconnectToken) {
+// Give a seat to the socket that holds its token. With onlyIfFree, a seat that
+// another socket is using stays with that socket.
+function reconnectPlayer(socketId, reconnectToken, onlyIfFree = false) {
   const info = tokenToPlayer.get(reconnectToken);
-  if (!info) return { error: 'Invalid reconnect token' };
+  if (!info) return { error: 'Seat not found' };
 
-  const room = rooms.get(info.roomCode);
-  if (!room) {
-    tokenToPlayer.delete(reconnectToken);
-    return { error: 'Room not found' };
-  }
-
-  const player = room.players.get(info.playerId);
-  if (!player) {
-    tokenToPlayer.delete(reconnectToken);
-    return { error: 'Player not found' };
-  }
+  const { roomCode, playerId } = info;
+  const room = rooms.get(roomCode);
+  const player = room.players.get(playerId);
+  if (player.isConnected && onlyIfFree) return { error: 'Seat in use', inUse: true };
 
   const oldSocketId = player.socketId;
   socketToRoom.delete(oldSocketId);
+  clearTimeout(player.holdTimer);
 
   player.socketId = socketId;
   player.isConnected = true;
   player.hasLeft = false;
-  socketToRoom.set(socketId, { roomCode: info.roomCode, playerId: info.playerId });
+  socketToRoom.set(socketId, { roomCode, playerId });
 
-  return { playerId: info.playerId, roomCode: info.roomCode, room, player };
+  return { playerId, roomCode, room, oldSocketId };
 }
 
+// The connection is gone. The player keeps their seat until leaveRoom().
 function disconnectSocket(socketId) {
-  const info = socketToRoom.get(socketId);
-  if (!info) return null;
+  const seat = getRoomBySocketId(socketId);
+  if (!seat) return null;
 
-  const room = rooms.get(info.roomCode);
-  if (!room) {
-    socketToRoom.delete(socketId);
-    return null;
-  }
-
-  const player = room.players.get(info.playerId);
-  if (!player) {
-    socketToRoom.delete(socketId);
-    return null;
-  }
-
-  player.isConnected = false;
   socketToRoom.delete(socketId);
-
-  if (room.state === 'lobby') {
-    const { roomDeleted, newHost } = leaveRoom(info.roomCode, info.playerId);
-    if (roomDeleted) return null;
-    return { roomCode: info.roomCode, room, playerId: info.playerId, newHost, disconnected: true };
-  }
-
-  // Mid-game they stay listed, so that votes and scores can still name them.
-  player.hasLeft = true;
-  const newHost = room.host === info.playerId ? transferHost(room) : null;
-
-  return { roomCode: info.roomCode, room, playerId: info.playerId, newHost, disconnected: false };
+  seat.room.players.get(seat.playerId).isConnected = false;
+  return seat;
 }
 
+// During a game they stay listed, so that votes and scores can still name them.
 function leaveRoom(roomCode, playerId) {
   const room = rooms.get(roomCode);
-  if (!room) return { roomDeleted: true };
-
   const player = room.players.get(playerId);
-  if (!player) return { roomDeleted: true };
 
+  clearTimeout(player.holdTimer);
   socketToRoom.delete(player.socketId);
-  tokenToPlayer.delete(player.reconnectToken);
-  room.players.delete(playerId);
-  room.ready.delete(playerId);
+  player.isConnected = false;
+  player.hasLeft = true;
 
-  if (room.players.size === 0) {
-    deleteRoom(roomCode);
-    return { roomDeleted: true };
+  if (room.state === 'lobby') {
+    tokenToPlayer.delete(player.reconnectToken);
+    room.players.delete(playerId);
+    room.ready.delete(playerId);
   }
 
-  const newHost = room.host === playerId ? transferHost(room) : null;
-
-  return { roomDeleted: false, newHost };
+  return {
+    newHost: room.host === playerId ? transferHost(room) : null,
+    isEmpty: Array.from(room.players.values()).every((p) => p.hasLeft),
+  };
 }
 
-function updateSettings(roomCode, playerId, newSettings) {
+// `settings` must have been through validate.settings().
+function updateSettings(roomCode, playerId, settings) {
   const room = rooms.get(roomCode);
   if (!room) return { error: 'Room not found' };
   if (room.state !== 'lobby') return { error: 'Game already in progress' };
@@ -209,50 +179,10 @@ function updateSettings(roomCode, playerId, newSettings) {
   const player = room.players.get(playerId);
   if (!player || !player.isHost) return { error: 'Only host can update settings' };
 
-  if (!newSettings || typeof newSettings !== 'object') return { error: 'Invalid settings' };
-
-  const validated = {};
-  for (const key of Object.keys(newSettings)) {
-    if (!(key in room.settings)) continue;
-    let val = newSettings[key];
-
-    if (typeof val === 'string') val = val.trim();
-
-    switch (key) {
-      case 'mode':
-        if (!VALID_MODES.includes(val)) continue;
-        break;
-      case 'drawingVisibility':
-        if (!VALID_VISIBILITY.includes(val)) continue;
-        break;
-      case 'wordCategory': {
-        if (!VALID_CATEGORIES.includes(val)) continue;
-        break;
-      }
-      case 'persistDrawings':
-        val = val === true || val === 'true';
-        break;
-      default:
-        if (typeof val === 'number' && SETTINGS_RANGES[key]) {
-          const r = SETTINGS_RANGES[key];
-          val = Math.max(r.min, Math.min(r.max, Math.round(val)));
-        } else if (typeof val === 'string' && !isNaN(Number(val))) {
-          val = Number(val);
-          if (SETTINGS_RANGES[key]) {
-            const r = SETTINGS_RANGES[key];
-            val = Math.max(r.min, Math.min(r.max, Math.round(val)));
-          }
-        }
-    }
-
-    validated[key] = val;
+  Object.assign(room.settings, settings);
+  if (settings.imposterCount && room.players.size < MIN_PLAYERS[settings.imposterCount]) {
+    room.settings.imposterCount = 1;
   }
-
-  if (validated.imposterCount && room.players.size < MIN_PLAYERS[validated.imposterCount]) {
-    validated.imposterCount = 1;
-  }
-
-  Object.assign(room.settings, validated);
   return { success: true, room };
 }
 
@@ -268,13 +198,8 @@ function kickPlayer(roomCode, hostId, targetId) {
   if (!target) return { error: 'Player not found' };
   if (targetId === hostId) return { error: 'Cannot kick yourself' };
 
-  const targetSocketId = target.socketId;
-  socketToRoom.delete(target.socketId);
-  tokenToPlayer.delete(target.reconnectToken);
-  room.players.delete(targetId);
-  room.ready.delete(targetId);
-
-  return { success: true, targetSocketId };
+  leaveRoom(roomCode, targetId);
+  return { success: true, targetSocketId: target.socketId };
 }
 
 function getRoom(roomCode) {
@@ -351,10 +276,16 @@ function deleteRoom(roomCode) {
     clearTimeout(room.gameState.playAgainTimer);
   }
   room.players.forEach((p) => {
+    clearTimeout(p.holdTimer);
     socketToRoom.delete(p.socketId);
     tokenToPlayer.delete(p.reconnectToken);
   });
   rooms.delete(roomCode);
+}
+
+function getIdleRooms() {
+  const cutoff = Date.now() - TIMING.ROOM_IDLE_MAX;
+  return Array.from(rooms.values()).filter((r) => r.state === 'lobby' && r.lastActive < cutoff);
 }
 
 function getPersistentScore(name) {
@@ -379,19 +310,10 @@ function getLeaderboard(count) {
   return entries.slice(0, count || 10);
 }
 
-setInterval(() => {
-  rooms.forEach((room, code) => {
-    if (room.players.size === 0) {
-      rooms.delete(code);
-    }
-  });
-}, TIMING.ROOM_CLEANUP_INTERVAL).unref();
-
 module.exports = {
   createRoom,
   joinRoom,
   leaveRoom,
-  transferHost,
   disconnectSocket,
   reconnectPlayer,
   updateSettings,
@@ -401,6 +323,7 @@ module.exports = {
   getSanitizedRoom,
   toggleReady,
   deleteRoom,
+  getIdleRooms,
   getPersistentScore,
   setPersistentScore,
   getLeaderboard,
